@@ -78,8 +78,9 @@ async def run(settings) -> None:
             BotCommand(command="help", description="Как пользоваться ботом"),
         ])
         logging.info(
-            "AnalystMock started. Provider: %s. Allowed participants: %d",
+            "AnalystMock started. Provider: %s. Public access: %s. Allowed participants: %d",
             settings.provider,
+            settings.public_access,
             len(settings.allowed_user_ids),
         )
         await dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"], close_bot_session=False)
@@ -109,7 +110,8 @@ def main() -> None:
             print("AI-провайдер:", settings.provider)
             print("Ключ OpenAI:", "задан" if settings.openai_api_key else "не задан")
             print("Токен hh.ru:", "задан" if settings.hh_app_token else "не задан")
-            print("Участников с доступом:", len(settings.allowed_user_ids))
+            print("Публичный доступ:", "включён" if settings.public_access else "выключен")
+            print("Участников в списке доступа:", len(settings.allowed_user_ids))
             print("Модель:", settings.model)
             print("Лимит AI-запросов на участника в сутки:", settings.daily_request_limit)
             print("Ollama URL:", settings.ollama_url)

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from weakref import WeakValueDictionary
 
 from aiogram import BaseMiddleware, F, Router
 from aiogram.enums import ChatAction, ChatType
@@ -146,10 +147,11 @@ def current_menu(service: TrainingService, user_id: int):
 
 
 class AccessMiddleware(BaseMiddleware):
-    def __init__(self, allowed: frozenset[int], service: TrainingService):
+    def __init__(self, allowed: frozenset[int], service: TrainingService, *, public_access: bool = False):
         self.allowed = allowed
         self.service = service
-        self.locks = {user_id: asyncio.Lock() for user_id in allowed}
+        self.public_access = public_access
+        self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def __call__(self, handler, event: Message | CallbackQuery, data):
         is_callback = isinstance(event, CallbackQuery)
@@ -161,7 +163,7 @@ class AccessMiddleware(BaseMiddleware):
         if not is_callback and command and command[0].split("@")[0] == "/me":
             await event.answer(f"Твой Telegram ID: {user_id}")
             return
-        if user_id not in self.allowed:
+        if not self.public_access and user_id not in self.allowed:
             if is_callback:
                 await event.answer("Бот доступен участникам закрытого теста.")
                 return
@@ -174,7 +176,8 @@ class AccessMiddleware(BaseMiddleware):
             if message.chat.id != user_id:
                 return
             await event.answer()
-        async with self.locks[user_id]:
+        lock = self.locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
             try:
                 return await handler(event, data)
             except (UserNotice, AIUnavailable, VacancyUnavailable) as exc:
@@ -240,7 +243,7 @@ def vacancy_text(recommendation: Recommendation) -> str:
 
 def create_router(settings, service: TrainingService, headhunter: HeadHunter | None = None) -> Router:
     router = Router()
-    access = AccessMiddleware(settings.allowed_user_ids, service)
+    access = AccessMiddleware(settings.allowed_user_ids, service, public_access=settings.public_access)
     router.message.outer_middleware(access)
     router.callback_query.outer_middleware(access)
 

@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,6 +243,23 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.trainer.generate.assert_not_awaited()
         self.assertEqual(len(self.sent), 1)
         self.assertIn("Твой Telegram ID: 33", self.sent[0][1])
+
+    async def test_public_access_keeps_each_users_training_private(self):
+        settings = replace(self.settings, public_access=True)
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(create_router(settings, self.service, self.headhunter))
+
+        await self.message("SQL", 11)
+        await self.message("Первый ответ", 11)
+        await self.message("/history", 33)
+        self.assertEqual(self.sent[-1], (33, "Тренировок пока нет."))
+
+        await self.message("SQL", 33, "group")
+        self.assertIsNone(self.store.active(33))
+        await self.message("SQL", 33)
+        self.assertIsNotNone(self.store.active(33))
+        self.assertEqual(self.store.statistics(33)["answers"], 0)
+        self.assertEqual(self.store.statistics(11)["answers"], 1)
 
     async def test_topic_name_is_accepted_as_answer_during_training(self):
         await self.message("SQL")

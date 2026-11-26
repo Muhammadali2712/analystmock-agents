@@ -19,6 +19,7 @@ class Settings:
     ollama_url: str = "http://127.0.0.1:11434"
     hh_app_token: str = field(default="", repr=False)
     hh_user_agent: str = ""
+    public_access: bool = False
 
 
 def load_settings() -> Settings:
@@ -65,4 +66,5 @@ def load_settings() -> Settings:
         ollama_url=ollama_url,
         hh_app_token=hh_app_token,
         hh_user_agent=hh_user_agent,
+        public_access=os.getenv("PUBLIC_ACCESS", "").strip().lower() in {"1", "true"},
     )
