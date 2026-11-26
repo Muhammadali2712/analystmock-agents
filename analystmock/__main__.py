@@ -5,25 +5,52 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand
 
-from analystmock.ai import OllamaTrainer, OpenAITrainer
+from analystmock.ai import AIUnavailable, OllamaTrainer, OpenAITrainer
+from analystmock.benchmark import run_benchmark
 from analystmock.bot import create_router
 from analystmock.config import load_settings
 from analystmock.db import Store
 from analystmock.service import TrainingService
 from analystmock.sql_bank import make_sql_quiz
+from analystmock.vacancies import HeadHunter
+
+
+def make_trainer(settings):
+    if settings.provider == "ollama":
+        return OllamaTrainer(settings.model, settings.ollama_url)
+    if settings.openai_api_key:
+        return OpenAITrainer(settings.openai_api_key, settings.model)
+    return None
+
+
+async def check_provider(settings, benchmark: bool) -> None:
+    trainer = make_trainer(settings)
+    if trainer is None:
+        raise ValueError("Добавь OPENAI_API_KEY в .env.")
+    try:
+        if benchmark:
+            await run_benchmark(trainer)
+            return
+        quiz = await trainer.generate("A/B-тесты", "", [])
+        if any(question.topic != "A/B-тесты" for question in quiz.questions):
+            raise AIUnavailable("При проверке провайдер сгенерировал вопросы по другой теме.")
+        question = quiz.questions[0]
+        feedback = await trainer.grade(question, question.reference_answer)
+        print(f"{settings.provider} · {settings.model} · получено 3 вопроса и пробная оценка {feedback.score}/10")
+    finally:
+        await trainer.close()
 
 
 async def run(settings) -> None:
     bot = Bot(settings.telegram_token)
     store = Store(settings.database_path)
     trainer = None
+    headhunter = None
     try:
-        if settings.provider == "ollama":
-            trainer = OllamaTrainer(settings.model, settings.ollama_url)
-        elif settings.openai_api_key:
-            trainer = OpenAITrainer(settings.openai_api_key, settings.model)
+        trainer = make_trainer(settings)
+        if settings.hh_app_token:
+            headhunter = HeadHunter(settings.hh_app_token, settings.hh_user_agent)
         dispatcher = Dispatcher()
-        local_sql = settings.provider == "ollama"
         service = TrainingService(
             store,
             trainer,
@@ -32,7 +59,7 @@ async def run(settings) -> None:
             self_check_topics=frozenset(),
             available_topics=None,
         )
-        dispatcher.include_router(create_router(settings, service))
+        dispatcher.include_router(create_router(settings, service, headhunter))
         webhook = await bot.get_webhook_info()
         if webhook.url:
             raise RuntimeError(
@@ -44,7 +71,8 @@ async def run(settings) -> None:
             BotCommand(command="progress", description="Мой прогресс"),
             BotCommand(command="history", description="История тренировок"),
             BotCommand(command="review", description="Последний разбор"),
-            BotCommand(command="flag", description="Отметить ошибку в последнем разборе"),
+            BotCommand(command="flag", description="Перепроверить последний ответ"),
+            BotCommand(command="vacancies", description="Подобрать вакансии"),
             BotCommand(command="cancel", description="Завершить тренировку"),
             BotCommand(command="me", description="Мой Telegram ID"),
             BotCommand(command="help", description="Как пользоваться ботом"),
@@ -54,17 +82,22 @@ async def run(settings) -> None:
             settings.provider,
             len(settings.allowed_user_ids),
         )
-        await dispatcher.start_polling(bot, allowed_updates=["message"], close_bot_session=False)
+        await dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"], close_bot_session=False)
     finally:
         store.close()
         if trainer:
             await trainer.close()
+        if headhunter:
+            await headhunter.close()
         await bot.session.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AnalystMock Telegram bot")
-    parser.add_argument("--check", action="store_true", help="Проверить настройки без сетевых запросов")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Проверить настройки без сетевых запросов")
+    mode.add_argument("--check-ai", action="store_true", help="Проверить генерацию и оценивание через AI")
+    mode.add_argument("--benchmark", action="store_true", help="Сравнить оценщика и ревьюера на 20 ответах")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -75,16 +108,20 @@ def main() -> None:
             print("Telegram-токен:", "задан" if settings.telegram_token else "не задан")
             print("AI-провайдер:", settings.provider)
             print("Ключ OpenAI:", "задан" if settings.openai_api_key else "не задан")
+            print("Токен hh.ru:", "задан" if settings.hh_app_token else "не задан")
             print("Участников с доступом:", len(settings.allowed_user_ids))
             print("Модель:", settings.model)
             print("Лимит AI-запросов на участника в сутки:", settings.daily_request_limit)
             print("Ollama URL:", settings.ollama_url)
             print("Проверка локальная. Доступ к Telegram и AI-провайдеру не проверялся.")
             return
+        if arguments.check_ai or arguments.benchmark:
+            asyncio.run(check_provider(settings, arguments.benchmark))
+            return
         if not settings.telegram_token:
             raise ValueError("Добавь TELEGRAM_BOT_TOKEN в .env. Образец настроек: .env.example.")
         asyncio.run(run(settings))
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, AIUnavailable) as exc:
         raise SystemExit(str(exc)) from None
     except KeyboardInterrupt:
         pass

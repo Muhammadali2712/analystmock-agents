@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 Topic = Literal["SQL", "Статистика", "A/B-тесты", "Продуктовые метрики"]
+ReviewTrigger = Literal["user", "automatic"]
 TOPICS = ("SQL", "Статистика", "A/B-тесты", "Продуктовые метрики")
 
 
@@ -21,7 +22,7 @@ class Quiz(BaseModel):
     questions: list[Question] = Field(min_length=3, max_length=3)
 
 
-class Feedback(BaseModel):
+class Assessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     correctness: int = Field(ge=0, le=5)
@@ -33,8 +34,23 @@ class Feedback(BaseModel):
     sample_answer: str = Field(min_length=1, max_length=1800)
     uncertain: bool
     uncertainty_reason: str = Field(max_length=400)
-    mode: Literal['ai', 'self_check'] = 'ai'
 
     @property
     def score(self) -> int:
         return self.correctness + self.completeness + self.clarity
+
+
+class Feedback(Assessment):
+    mode: Literal['ai', 'self_check'] = 'ai'
+
+
+class IndependentReview(Assessment):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ReviewOutcome(BaseModel):
+    original: Feedback
+    independent: IndependentReview
+    accepted: Feedback | None
+    reason: str
+    trigger: ReviewTrigger

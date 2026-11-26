@@ -6,7 +6,9 @@ import httpx
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
-from analystmock.models import Feedback, Question, Quiz
+from analystmock.models import Assessment, Feedback, IndependentReview, Question, Quiz
+from analystmock.short_feedback import AIComment, COMMENT_GRADING, SHORT_GRADING, ShortFeedback
+from analystmock.sql_checker import SQLCheck, grade_sql
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +28,20 @@ GENERATION = """
 используй её требования к аналитике; не включай темы вне Product Analytics.
 Для смешанной тренировки выбери три разные темы из доступных.
 Учитывай список недавних вопросов и избегай буквальных повторов.
+Если указаны focus_topics, используй их для смешанной тренировки и в рамках
+требований вакансии. Начни с темы, по которой нужно собрать больше данных.
 Для SQL укажи схему таблиц, поля и все необходимые условия, диалект PostgreSQL.
 Для расчётов дай все числа. Для A/B-тестов и метрик явно задай цель и контекст.
 В reference_answer дай проверяемое решение, в criteria - 2-5 существенных
 критериев проверки. Каждый критерий не длиннее 200 символов.
 Не используй задачи, которым нужны изображения, файлы или внешние ссылки.
+"""
+
+REVIEW = """
+Ты ревьюер оценки. Самостоятельно реши задачу, сверив условие с критериями.
+Изучи альтернативные способы решения. Укажи конкретный фрагмент ответа или
+существенный пропуск, от которого зависит твоя оценка. Запиши это в reason.
+Если данных для вывода мало, пометь оценку как uncertain и объясни причину.
 """
 
 GRADING = """
@@ -84,19 +95,30 @@ class OpenAITrainer:
                 "Если ошибка повторяется, проверь ключ, модель и доступный баланс API."
             ) from None
 
-    async def generate(self, topic: str, vacancy: str, recent: list[str]) -> Quiz:
+    async def generate(
+        self, topic: str, vacancy: str, recent: list[str], *, focus_topics: tuple[str, ...] = (),
+    ) -> Quiz:
         return await self._parse(
             GENERATION,
-            {"topic": topic, "vacancy": vacancy, "recent_questions": recent},
+            {"topic": topic, "vacancy": vacancy, "recent_questions": recent, "focus_topics": focus_topics},
             Quiz,
             5500,
         )
 
     async def grade(self, question: Question, answer: str) -> Feedback:
-        return await self._parse(
+        result = await self._parse(
             GRADING,
             {"question": question.model_dump(), "candidate_answer": answer},
-            Feedback,
+            Assessment,
+            2500,
+        )
+        return Feedback.model_validate(result.model_dump())
+
+    async def review(self, question: Question, answer: str) -> IndependentReview:
+        return await self._parse(
+            GRADING + REVIEW,
+            {"question": question.model_dump(), "candidate_answer": answer},
+            IndependentReview,
             2500,
         )
 
@@ -154,51 +176,52 @@ class OllamaTrainer:
             logger.warning("Ollama request failed: %s", type(exc).__name__)
             raise AIUnavailable("Не удалось получить разбор от Ollama.") from None
 
-    async def generate(self, topic: str, vacancy: str, recent: list[str]) -> Quiz:
+    async def generate(
+        self, topic: str, vacancy: str, recent: list[str], *, focus_topics: tuple[str, ...] = (),
+    ) -> Quiz:
         return await self._parse(
             GENERATION,
-            {"topic": topic, "vacancy": vacancy, "recent_questions": recent},
+            {"topic": topic, "vacancy": vacancy, "recent_questions": recent, "focus_topics": focus_topics},
             Quiz,
             3000,
         )
 
+    async def grade_bank_sql(self, question: Question, answer: str, check: SQLCheck) -> Feedback:
+        comment = None
+        try:
+            comment = await asyncio.wait_for(
+                self._parse(
+                    COMMENT_GRADING,
+                    {
+                        "question": question.model_dump(),
+                        "candidate_answer": answer,
+                        "verified_check": check.payload(),
+                    },
+                    AIComment,
+                    220,
+                ),
+                timeout=25.0,
+            )
+        except (asyncio.TimeoutError, AIUnavailable):
+            logger.info("SQL feedback comment unavailable")
+
+        return Feedback(
+            correctness=check.correctness,
+            completeness=check.completeness,
+            clarity=check.clarity,
+            strengths=(comment.strengths if comment else check.strengths)[:3],
+            errors=check.errors[:3],
+            improvement=(comment.improvement.strip() if comment else "") or check.improvement,
+            sample_answer=question.reference_answer,
+            uncertain=False,
+            uncertainty_reason="",
+        )
+
     async def grade(self, question: Question, answer: str) -> Feedback:
         if question.topic == "SQL":
-            from analystmock.short_feedback import AIComment, COMMENT_GRADING
-            from analystmock.sql_checker import grade_sql
-
             check = grade_sql(question, answer)
-            comment = None
-            try:
-                comment = await asyncio.wait_for(
-                    self._parse(
-                        COMMENT_GRADING,
-                        {
-                            "question": question.model_dump(),
-                            "candidate_answer": answer,
-                            "verified_check": check.payload(),
-                        },
-                        AIComment,
-                        220,
-                    ),
-                    timeout=25.0,
-                )
-            except (asyncio.TimeoutError, AIUnavailable):
-                logger.warning("AI-комментарий не успел ответить, использую проверенные правила")
-
-            return Feedback(
-                correctness=check.correctness,
-                completeness=check.completeness,
-                clarity=check.clarity,
-                strengths=((comment.strengths if comment else check.strengths)[:3]),
-                errors=check.errors[:3],
-                improvement=(comment.improvement if comment else check.improvement).strip(),
-                sample_answer=question.reference_answer,
-                uncertain=not check.recognized,
-                uncertainty_reason="" if check.recognized else check.errors[0],
-            )
-
-        from analystmock.short_feedback import SHORT_GRADING, ShortFeedback
+            if check.recognized:
+                return await self.grade_bank_sql(question, answer, check)
         try:
             result = await asyncio.wait_for(
                 self._parse(
@@ -217,3 +240,17 @@ class OllamaTrainer:
         if result.uncertain:
             sample = "Решение требует проверки: " + result.uncertainty_reason
         return Feedback(**result.model_dump(), sample_answer=sample)
+
+    async def review(self, question: Question, answer: str) -> IndependentReview:
+        try:
+            return await asyncio.wait_for(
+                self._parse(
+                    GRADING + REVIEW,
+                    {"question": question.model_dump(), "candidate_answer": answer},
+                    IndependentReview,
+                    1000,
+                ),
+                timeout=90.0,
+            )
+        except asyncio.TimeoutError:
+            raise AIUnavailable("Ревьюер отвечает слишком долго. Позже повтори /flag.") from None

@@ -3,18 +3,21 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import SendChatAction, SendMessage
-from aiogram.types import Chat, Message, Update, User
+from aiogram.methods import AnswerCallbackQuery, SendChatAction, SendMessage
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from analystmock.ai import AIUnavailable, OpenAITrainer
 from analystmock.bot import AccessMiddleware, create_router, split_text
 from analystmock.config import Settings
 from analystmock.db import Store
-from analystmock.models import Feedback, Question, Quiz
+from analystmock.models import Assessment, Feedback, IndependentReview, Question, Quiz
 from analystmock.service import TrainingService, UserNotice
+from analystmock.sql_bank import SQL_QUESTIONS
+from analystmock.vacancies import Vacancy
 
 
 def sample_quiz(topic="SQL"):
@@ -190,9 +193,16 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings("123456789:LOCAL_TEST_ONLY", "", frozenset({11, 22}), "test", Path("unused"), 40)
         self.bot = Bot(self.settings.telegram_token)
         self.sent = []
+        self.vacancy = Vacancy(
+            "101", "Стажёр продуктовый аналитик", "Учебная компания", "Москва",
+            "Обязанности: анализировать эксперименты и данные заказов. Требования: SQL.", ("SQL", "A/B-тесты"),
+        )
+        self.headhunter = SimpleNamespace(
+            search=AsyncMock(return_value=[self.vacancy]), vacancy=AsyncMock(return_value=self.vacancy),
+        )
 
         async def request(bot, method, timeout=None):
-            if isinstance(method, SendChatAction):
+            if isinstance(method, (SendChatAction, AnswerCallbackQuery)):
                 return True
             if isinstance(method, SendMessage):
                 self.sent.append((method.chat_id, method.text))
@@ -202,7 +212,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.session.make_request = AsyncMock(side_effect=request)
         self.dispatcher = Dispatcher()
-        self.dispatcher.include_router(create_router(self.settings, self.service))
+        self.dispatcher.include_router(create_router(self.settings, self.service, self.headhunter))
         self.counter = 0
 
     async def asyncTearDown(self):
@@ -271,6 +281,38 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(middleware(handler, event, {}), middleware(handler, event, {}))
         self.assertEqual(maximum, 1)
 
+    async def test_vacancy_callback_starts_existing_training(self):
+        await self.message("Подобрать вакансии")
+        await self.message("Вакансии в Москве")
+        self.headhunter.search.assert_awaited_once_with("1", False)
+        cards = [call.args[1] for call in self.bot.session.make_request.await_args_list
+                 if isinstance(call.args[1], SendMessage) and call.args[1].text.startswith(self.vacancy.title)]
+        action = cards[0].reply_markup.inline_keyboard[0][1]
+        callback = CallbackQuery(
+            id="local-callback", from_user=User(id=11, is_bot=False, first_name="Tester"),
+            chat_instance="private", data=action.callback_data,
+            message=Message(message_id=80, date=datetime.now(timezone.utc), chat=Chat(id=11, type="private")),
+        )
+        await self.dispatcher.feed_update(self.bot, Update(update_id=81, callback_query=callback))
+        self.headhunter.vacancy.assert_awaited_once_with("101")
+        self.assertEqual(self.store.active(11).label, "По вакансии")
+        self.assertIn(self.vacancy.title, self.trainer.generate.await_args.args[1])
+
+    async def test_flag_shows_original_and_corrected_score(self):
+        quiz = Quiz(questions=[SQL_QUESTIONS[4], SQL_QUESTIONS[0], SQL_QUESTIONS[1]])
+        session = self.store.create(11, "SQL", quiz)
+        answer = ("SELECT DISTINCT ON (user_id) user_id, id, created_at FROM orders "
+                  "ORDER BY user_id, created_at DESC, id DESC;")
+        self.store.save_answer(session, 100, answer, sample_feedback())
+        self.trainer.review = AsyncMock(return_value=IndependentReview(
+            **sample_feedback().model_dump(exclude={"mode"}), reason="Сверил SELECT и порядок сортировки.",
+        ))
+        await self.message("/flag")
+        self.assertIn("Первая оценка: 8/10", self.sent[-1][1])
+        self.assertIn("Итоговая оценка: 10/10", self.sent[-1][1])
+        await self.message("Мой прогресс")
+        self.assertIn("SQL: 10.0/10", self.sent[-1][1])
+
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_sdk_serializes_schema_and_parses_http_response(self):
@@ -289,7 +331,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 "tool_choice": "auto", "tools": [],
                 "output": [{"id": "msg_test", "type": "message", "role": "assistant", "status": "completed",
                             "content": [{"type": "output_text", "annotations": [],
-                                         "text": sample_feedback().model_dump_json()}]}],
+                                         "text": sample_feedback().model_dump_json(exclude={"mode"})}]}],
             })
 
         trainer = OpenAITrainer("local-test-key", "test-model")
@@ -303,6 +345,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.score, 8)
             self.assertEqual(requests[0]["text"]["format"]["type"], "json_schema")
             self.assertTrue(requests[0]["text"]["format"]["strict"])
+            self.assertNotIn("mode", requests[0]["text"]["format"]["schema"]["properties"])
             self.assertFalse(requests[0]["store"])
         finally:
             await trainer.close()
@@ -319,7 +362,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(params["store"])
             self.assertNotIn(answer, params["instructions"])
             self.assertIn(answer, params["input"][0]["content"])
-            self.assertEqual(params["text_format"], Feedback)
+            self.assertEqual(params["text_format"], Assessment)
             self.assertEqual(result.score, 8)
         finally:
             await trainer.close()

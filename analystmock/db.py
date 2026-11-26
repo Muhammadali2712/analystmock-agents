@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from analystmock.models import Feedback, Quiz
+from analystmock.models import Feedback, Question, Quiz, ReviewOutcome
 
 
 @dataclass
@@ -19,6 +19,15 @@ class Session:
     @property
     def question(self):
         return self.quiz.questions[self.position]
+
+
+@dataclass(frozen=True)
+class Answer:
+    id: int
+    question: Question
+    text: str
+    feedback: Feedback
+    flagged: bool
 
 
 class Store:
@@ -60,6 +69,11 @@ class Store:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(session_id, position),
                 UNIQUE(user_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS answer_reviews (
+                answer_id INTEGER PRIMARY KEY REFERENCES answers(id) ON DELETE CASCADE,
+                outcome TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS requests (
                 user_id INTEGER NOT NULL,
@@ -163,6 +177,27 @@ class Store:
         ).fetchone()
         return Feedback.model_validate_json(row[0]) if row else None
 
+    def latest_answer(self, user_id: int) -> Answer | None:
+        row = self.connection.execute(
+            """SELECT a.id, a.position, a.answer, a.feedback, a.flagged, s.quiz
+               FROM answers a JOIN sessions s ON a.session_id = s.id
+               WHERE a.user_id = ? ORDER BY a.id DESC LIMIT 1""", (user_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return Answer(
+            row["id"], Quiz.model_validate_json(row["quiz"]).questions[row["position"]],
+            row["answer"], Feedback.model_validate_json(row["feedback"]), bool(row["flagged"]),
+        )
+
+    def flag_answer(self, user_id: int, answer_id: int) -> None:
+        with self.connection:
+            self.connection.execute(
+                """UPDATE answers SET flagged = 1 WHERE id = ? AND user_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM answer_reviews WHERE answer_id = answers.id)""",
+                (answer_id, user_id),
+            )
+
     def flag_latest(self, user_id: int) -> bool:
         with self.connection:
             cursor = self.connection.execute(
@@ -171,6 +206,35 @@ class Store:
                 (user_id,),
             )
         return cursor.rowcount == 1
+
+    def answer_review(self, user_id: int, answer_id: int) -> ReviewOutcome | None:
+        row = self.connection.execute(
+            """SELECT r.outcome FROM answer_reviews r JOIN answers a ON a.id = r.answer_id
+               WHERE a.user_id = ? AND a.id = ?""", (user_id, answer_id),
+        ).fetchone()
+        return ReviewOutcome.model_validate_json(row[0]) if row else None
+
+    def save_review(self, user_id: int, answer_id: int, outcome: ReviewOutcome) -> ReviewOutcome:
+        with self.connection:
+            cursor = self.connection.execute(
+                """INSERT INTO answer_reviews(answer_id, outcome)
+                   SELECT id, ? FROM answers WHERE id = ? AND user_id = ?
+                   ON CONFLICT(answer_id) DO NOTHING""",
+                (outcome.model_dump_json(), answer_id, user_id),
+            )
+            if cursor.rowcount == 0:
+                saved = self.answer_review(user_id, answer_id)
+                if saved is None:
+                    raise LookupError("Ответ для перепроверки не найден.")
+                return saved
+            if outcome.accepted is not None:
+                feedback = outcome.accepted
+                self.connection.execute(
+                    """UPDATE answers SET feedback = ?, score = ?, uncertain = ?, flagged = 0
+                       WHERE id = ? AND user_id = ?""",
+                    (feedback.model_dump_json(), feedback.score, int(feedback.uncertain), answer_id, user_id),
+                )
+        return outcome
 
     def recent_questions(self, user_id: int) -> list[str]:
         rows = self.connection.execute(

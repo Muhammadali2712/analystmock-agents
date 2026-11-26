@@ -1,6 +1,12 @@
+import logging
+
+from analystmock.agents import Evaluator, Interviewer, Reviewer
 from analystmock.ai import AIUnavailable
-from analystmock.db import Store
-from analystmock.models import TOPICS, Feedback
+from analystmock.db import Answer, Store
+from analystmock.models import TOPICS, Feedback, ReviewOutcome, ReviewTrigger
+from analystmock.sql_verification import SQLVerification, verify_sql
+
+logger = logging.getLogger(__name__)
 
 
 class UserNotice(Exception):
@@ -15,6 +21,9 @@ class TrainingService:
         self.trainer = trainer
         self.daily_limit = daily_limit
         self.question_banks = question_banks or {}
+        self.interviewer = Interviewer(trainer, self.question_banks)
+        self.evaluator = Evaluator(trainer)
+        self.reviewer = Reviewer(trainer)
         self.self_check_topics = self_check_topics
         self.available_topics = available_topics
 
@@ -35,16 +44,15 @@ class TrainingService:
             text = vacancy.strip()
             if len(text) < 60 or len(text) > 4000 or (text.startswith(("http://", "https://")) and " " not in text):
                 raise UserNotice("Пришли текст требований и обязанностей из вакансии, от 60 до 4000 символов.")
-        if topic in self.question_banks:
-            quiz = self.question_banks[topic](self.store.recent_questions(user_id))
-        else:
+        if topic not in self.question_banks:
             self._reserve(user_id)
-            quiz = await self.trainer.generate(topic, vacancy, self.store.recent_questions(user_id))
+        focus_topics = ()
+        if topic in {"Смешанная тренировка", "По вакансии"}:
+            topics = self.store.statistics(user_id)["topics"]
+            focus_topics = tuple(row["topic"] for row in topics if row["average"] < 8)
+        quiz = await self.interviewer.prepare(topic, vacancy, self.store.recent_questions(user_id), focus_topics)
         if topic in TOPICS and any(question.topic != topic for question in quiz.questions):
             raise AIUnavailable("AI выбрал другую тему. Попробуй запустить тренировку ещё раз.")
-        prompts = [question.prompt.strip().casefold() for question in quiz.questions]
-        if len(set(prompts)) != len(prompts):
-            raise AIUnavailable("AI повторил вопросы. Попробуй запустить тренировку ещё раз.")
         return self.store.create(user_id, topic, quiz)
 
     async def answer(self, user_id: int, message_id: int, text: str):
@@ -57,6 +65,7 @@ class TrainingService:
             raise UserNotice("Ответ уже разобран. Нажми «Следующий вопрос».")
         if not 1 <= len(text.strip()) <= 4000:
             raise UserNotice("Пришли ответ текстом, от 1 до 4000 символов.")
+        check = None
         if session.label in self.self_check_topics:
             question = session.question
             feedback = Feedback(
@@ -73,6 +82,47 @@ class TrainingService:
             )
         else:
             self._reserve(user_id)
-            feedback = await self.trainer.grade(session.question, text.strip())
+            feedback, check = await self.evaluator.assess(session.question, text.strip())
         self.store.save_answer(session, message_id, text.strip(), feedback)
+        if (
+            feedback.mode != "self_check" and self.reviewer.available
+            and self.evaluator.needs_review(feedback, check)
+        ):
+            answer = self.store.latest_answer(user_id)
+            try:
+                outcome = await self._request_review(user_id, answer, check, "automatic")
+            except (AIUnavailable, UserNotice) as exc:
+                logger.info("Automatic review unavailable: %s", type(exc).__name__)
+                feedback = feedback.model_copy(update={
+                    "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить через /flag.",
+                })
+            else:
+                feedback = outcome.accepted or feedback.model_copy(update={
+                    "uncertain": True, "uncertainty_reason": outcome.reason,
+                })
         return feedback, self.store.active(user_id)
+
+    async def _request_review(
+        self, user_id: int, answer: Answer, check: SQLVerification | None, trigger: ReviewTrigger,
+    ) -> ReviewOutcome:
+        existing = self.store.answer_review(user_id, answer.id)
+        if existing is not None:
+            return existing
+        self.store.flag_answer(user_id, answer.id)
+        if not self.reviewer.available:
+            raise UserNotice("Оценка отмечена как спорная. Ревьюер сейчас недоступен.")
+        self._reserve(user_id)
+        outcome = await self.reviewer.reassess(answer.question, answer.text, answer.feedback, check, trigger)
+        return self.store.save_review(user_id, answer.id, outcome)
+
+    async def review_latest(self, user_id: int) -> ReviewOutcome:
+        answer = self.store.latest_answer(user_id)
+        if answer is None:
+            raise UserNotice("Пока нет ответа для перепроверки.")
+        if answer.feedback.mode == "self_check":
+            raise UserNotice("Этот ответ сохранён в режиме самопроверки.")
+        check = verify_sql(answer.question, answer.text) if answer.question.topic == "SQL" else None
+        try:
+            return await self._request_review(user_id, answer, check, "user")
+        except AIUnavailable as exc:
+            raise UserNotice(f"Оценка отмечена как спорная. {exc} Для повтора нажми /flag.") from None

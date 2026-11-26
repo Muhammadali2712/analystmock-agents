@@ -17,6 +17,8 @@ class Settings:
     daily_request_limit: int
     provider: str = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
+    hh_app_token: str = field(default="", repr=False)
+    hh_user_agent: str = ""
 
 
 def load_settings() -> Settings:
@@ -30,8 +32,8 @@ def load_settings() -> Settings:
         limit = int(os.getenv("DAILY_AI_REQUEST_LIMIT", "40"))
     except ValueError as exc:
         raise ValueError("В ALLOWED_USER_IDS и DAILY_AI_REQUEST_LIMIT нужны числа.") from exc
-    if len(allowed) > 2 or any(value <= 0 for value in allowed):
-        raise ValueError("В ALLOWED_USER_IDS укажи один или два положительных Telegram ID.")
+    if any(value <= 0 for value in allowed):
+        raise ValueError("В ALLOWED_USER_IDS укажи положительные Telegram ID через запятую.")
     if not 1 <= limit <= 500:
         raise ValueError("DAILY_AI_REQUEST_LIMIT должен быть от 1 до 500.")
     provider = os.getenv("AI_PROVIDER", "ollama").strip().lower()
@@ -48,6 +50,10 @@ def load_settings() -> Settings:
     database = Path(os.getenv("DATABASE_PATH", "data/analystmock.sqlite3"))
     if not database.is_absolute():
         database = ROOT / database
+    hh_app_token = os.getenv("HH_APP_TOKEN", "").strip()
+    hh_user_agent = os.getenv("HH_USER_AGENT", "").strip()
+    if hh_app_token and (not hh_user_agent or not hh_user_agent.isascii()):
+        raise ValueError("Укажи HH_USER_AGENT латиницей с названием приложения и контактным email.")
     return Settings(
         telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
@@ -57,4 +63,6 @@ def load_settings() -> Settings:
         daily_request_limit=limit,
         provider=provider,
         ollama_url=ollama_url,
+        hh_app_token=hh_app_token,
+        hh_user_agent=hh_user_agent,
     )

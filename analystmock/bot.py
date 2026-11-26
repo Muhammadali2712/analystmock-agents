@@ -1,15 +1,17 @@
 import asyncio
 import logging
 
-from aiogram import BaseMiddleware, Router
+from aiogram import BaseMiddleware, F, Router
 from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 from aiogram.utils.chat_action import ChatActionSender
 
 from analystmock.ai import AIUnavailable
-from analystmock.models import TOPICS, Feedback
+from analystmock.db import Store
+from analystmock.models import TOPICS, Feedback, ReviewOutcome
 from analystmock.service import TrainingService, UserNotice
+from analystmock.vacancies import HeadHunter, Recommendation, VacancyUnavailable, rank_vacancies
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +27,19 @@ MAIN = keyboard([
     ["Быстрая тренировка", "По теме"],
     ["По вакансии", "Мой прогресс"],
     ["История", "Последний разбор"],
+    ["Подобрать вакансии"],
 ])
 SQL_MAIN = keyboard([["SQL", "Мой прогресс"], ["История", "Последний разбор"]])
 SQL_NEXT_MENU = keyboard([["Следующий вопрос"], ["Последний разбор"], ["Завершить тренировку"]])
 TOPIC_MENU = keyboard([["SQL", "Статистика"], ["A/B-тесты", "Продуктовые метрики"], ["Назад"]])
 ANSWER_MENU = keyboard([["Мой прогресс", "История"], ["Завершить тренировку"]])
 NEXT_MENU = keyboard([["Следующий вопрос"], ["Ошибка в разборе", "Последний разбор"], ["Завершить тренировку"]])
+VACANCY_FILTERS = {
+    "Вакансии в Москве": ("1", False),
+    "Удалённые вакансии": (None, True),
+    "Вакансии в любом городе": (None, False),
+}
+VACANCY_MENU = keyboard([list(VACANCY_FILTERS)[:2], ["Вакансии в любом городе"], ["Назад"]])
 
 HELP = (
     "AnalystMock помогает готовиться к собеседованиям на Product Analyst.\n\n"
@@ -38,13 +47,14 @@ HELP = (
     "В каждой тренировке 3 вопроса. Отвечай одним текстовым сообщением.\n\n"
     "Оценка: правильность 0-5, полнота 0-3, понятность 0-2. "
     "AI может ошибаться. Если сомневаешься в разборе, нажми «Ошибка в разборе» "
-    "или /flag. Спорные оценки не входят в средние баллы.\n\n"
+    "или /flag. Ревьюер сверит твой ответ с критериями. Спорные оценки не входят в средние баллы.\n\n"
     "/start - меню или продолжение\n"
     "/next - следующий вопрос\n"
     "/progress - результаты\n"
     "/history - последние тренировки\n"
     "/review - последний разбор\n"
-    "/flag - отметить последний разбор как спорный\n"
+    "/flag - перепроверить последний ответ\n"
+    "/vacancies - подобрать вакансии по результатам тренировок\n"
     "/cancel - завершить текущую тренировку\n"
     "/me - твой Telegram ID\n\n"
     "Провайдер AI выбирается в .env. В режиме Ollama ответы обрабатываются локально "
@@ -99,6 +109,31 @@ def feedback_text(feedback: Feedback) -> str:
     return "\n\n".join(sections)
 
 
+def review_text(outcome: ReviewOutcome) -> str:
+    original = f"Первая оценка: {outcome.original.score}/10"
+    independent = f"Оценка ревьюера: {outcome.independent.score}/10"
+    lines = ["Перепроверка ответа", original, independent, outcome.reason]
+    if outcome.accepted is None:
+        lines.append("Оценка пока спорная. В прогрессе она не учитывается.")
+    else:
+        lines.append(feedback_text(outcome.accepted).replace("Оценка AI:", "Итоговая оценка:", 1))
+    return "\n\n".join(lines)
+
+
+def latest_report(store: Store, user_id: int) -> str:
+    answer = store.latest_answer(user_id)
+    if answer is None:
+        return "Разборов пока нет."
+    review = store.answer_review(user_id, answer.id)
+    if review is not None:
+        return review_text(review)
+    if answer.flagged:
+        return feedback_text(answer.feedback.model_copy(update={
+            "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить через /flag.",
+        }))
+    return feedback_text(answer.feedback)
+
+
 def current_menu(service: TrainingService, user_id: int):
     session = service.store.active(user_id)
     if session:
@@ -116,30 +151,39 @@ class AccessMiddleware(BaseMiddleware):
         self.service = service
         self.locks = {user_id: asyncio.Lock() for user_id in allowed}
 
-    async def __call__(self, handler, event: Message, data):
-        if event.chat.type != ChatType.PRIVATE or event.from_user is None:
+    async def __call__(self, handler, event: Message | CallbackQuery, data):
+        is_callback = isinstance(event, CallbackQuery)
+        message = event.message if is_callback else event
+        if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or event.from_user is None:
             return
         user_id = event.from_user.id
-        command = (event.text or "").split(maxsplit=1)
-        if command and command[0].split("@")[0] == "/me":
+        command = (message.text or "").split(maxsplit=1)
+        if not is_callback and command and command[0].split("@")[0] == "/me":
             await event.answer(f"Твой Telegram ID: {user_id}")
             return
         if user_id not in self.allowed:
+            if is_callback:
+                await event.answer("Бот доступен участникам закрытого теста.")
+                return
             await event.answer(
                 "Сейчас бот доступен только участникам закрытого теста.\n"
                 f"Твой Telegram ID: {user_id}. Передай его создателю бота для настройки доступа."
             )
             return
+        if is_callback:
+            if message.chat.id != user_id:
+                return
+            await event.answer()
         async with self.locks[user_id]:
             try:
                 return await handler(event, data)
-            except (UserNotice, AIUnavailable) as exc:
-                await send(event, str(exc), current_menu(self.service, user_id))
+            except (UserNotice, AIUnavailable, VacancyUnavailable) as exc:
+                await send(message, str(exc), current_menu(self.service, user_id))
             except TelegramAPIError as exc:
                 logger.warning("Telegram delivery failed: %s", type(exc).__name__)
             except Exception as exc:
                 logger.error("Handler failed: %s", type(exc).__name__)
-                await event.answer("Не получилось обработать сообщение. Нажми /start, чтобы продолжить.")
+                await message.answer("Не получилось обработать сообщение. Нажми /start, чтобы продолжить.")
 
 
 async def show_question(message: Message, session) -> None:
@@ -158,7 +202,7 @@ async def show_progress(message: Message, service: TrainingService, user_id: int
         f"Завершено тренировок: {stats['completed']}",
         f"Разобрано ответов: {stats['answers']}",
         f"Ответов без автоматической оценки: {stats['uncertain']}",
-        f"Отмечено тобой как спорные: {stats['flagged']}",
+        f"Спорных оценок: {stats['flagged']}",
     ]
     if stats["topics"]:
         lines.append("\nСредний балл по темам:")
@@ -179,9 +223,42 @@ async def show_progress(message: Message, service: TrainingService, user_id: int
     await send(message, "\n".join(lines), current_menu(service, user_id))
 
 
-def create_router(settings, service: TrainingService) -> Router:
+def vacancy_text(recommendation: Recommendation) -> str:
+    vacancy = recommendation.vacancy
+    lines = [vacancy.title, " · ".join(item for item in (vacancy.employer, vacancy.city) if item)]
+    for title, topics in (
+        ("Хорошие результаты", recommendation.strengths),
+        ("Стоит повторить", recommendation.practice),
+        ("Мало данных", recommendation.unmeasured),
+    ):
+        if topics:
+            lines.append(f"{title}: {', '.join(topics)}")
+    if not vacancy.skills:
+        lines.append("Сравни требования напрямую по ссылке.")
+    return "\n".join(lines)
+
+
+def create_router(settings, service: TrainingService, headhunter: HeadHunter | None = None) -> Router:
     router = Router()
-    router.message.outer_middleware(AccessMiddleware(settings.allowed_user_ids, service))
+    access = AccessMiddleware(settings.allowed_user_ids, service)
+    router.message.outer_middleware(access)
+    router.callback_query.outer_middleware(access)
+
+    @router.callback_query(F.data.startswith("practice:"))
+    async def practice_vacancy(callback: CallbackQuery):
+        user_id = callback.from_user.id
+        message = callback.message
+        if service.store.active(user_id):
+            raise UserNotice("Заверши текущую тренировку перед запуском новой.")
+        if headhunter is None:
+            raise UserNotice("Для подбора вакансий подключи API hh.ru.")
+        vacancy = await headhunter.vacancy(callback.data.split(":", 1)[1])
+        if vacancy is None:
+            raise UserNotice("Вакансия закрыта или недоступна. Попробуй обновить подборку.")
+        await message.answer("Готовлю вопросы по вакансии…")
+        async with ChatActionSender(bot=message.bot, chat_id=message.chat.id, action=ChatAction.TYPING):
+            session = await service.start(user_id, "По вакансии", vacancy.training_text)
+        await show_question(message, session)
 
     @router.message()
     async def handle(message: Message):
@@ -197,7 +274,7 @@ def create_router(settings, service: TrainingService) -> Router:
         if command == "/start" or text == "Назад":
             session = store.active(user_id)
             if session and session.awaiting_next:
-                await send(message, feedback_text(store.latest_feedback(user_id)), current_menu(service, user_id))
+                await send(message, latest_report(store, user_id), current_menu(service, user_id))
             elif session:
                 await show_question(message, session)
             else:
@@ -236,6 +313,35 @@ def create_router(settings, service: TrainingService) -> Router:
             await show_progress(message, service, user_id)
             return
 
+        if command == "/vacancies" or text == "Подобрать вакансии" or text in VACANCY_FILTERS:
+            if store.active(user_id):
+                raise UserNotice("Заверши текущую тренировку перед подбором вакансий.")
+            if headhunter is None:
+                raise UserNotice("Для подбора вакансий подключи API hh.ru.")
+            store.set_vacancy_mode(user_id, False)
+            if text not in VACANCY_FILTERS:
+                await send(message, "Где искать вакансии?", VACANCY_MENU)
+                return
+            area, remote = VACANCY_FILTERS[text]
+            async with ChatActionSender(bot=message.bot, chat_id=message.chat.id, action=ChatAction.TYPING):
+                vacancies = await headhunter.search(area, remote)
+            recommendations = rank_vacancies(vacancies, store.statistics(user_id)["topics"])[:5]
+            if not recommendations:
+                await send(message, "По этим фильтрам свежих вакансий пока нет.", VACANCY_MENU)
+                return
+            intro = "Свежие вакансии продуктового аналитика"
+            if not any(item.strengths or item.practice for item in recommendations):
+                intro += "\nПока мало данных для сравнения, поэтому показываю по свежести."
+            await send(message, intro, VACANCY_MENU)
+            for recommendation in recommendations:
+                vacancy = recommendation.vacancy
+                actions = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="На hh.ru", url=vacancy.url),
+                    InlineKeyboardButton(text="Потренироваться", callback_data=f"practice:{vacancy.id}"),
+                ]])
+                await send(message, vacancy_text(recommendation), actions)
+            return
+
         if command == "/history" or text == "История":
             rows = store.history(user_id)
             labels = {"active": "в процессе", "completed": "завершена", "cancelled": "остановлена"}
@@ -250,21 +356,13 @@ def create_router(settings, service: TrainingService) -> Router:
             return
 
         if command == "/review" or text == "Последний разбор":
-            feedback = store.latest_feedback(user_id)
-            await send(message, feedback_text(feedback) if feedback else "Разборов пока нет.", current_menu(service, user_id))
+            await send(message, latest_report(store, user_id), current_menu(service, user_id))
             return
 
         if command == "/flag" or text == "Ошибка в разборе":
-            latest = store.latest_feedback(user_id)
-            if latest is not None and latest.mode == "self_check":
-                await message.answer("В самопроверке нет AI-оценки. Ответ уже сохранён без баллов.")
-                return
-            marked = store.flag_latest(user_id)
-            await message.answer(
-                "Отметил последний разбор как спорный и исключил его из средних баллов. "
-                "Сверьте его с учебными материалами."
-                if marked else "Пока нет разбора, который можно отметить."
-            )
+            async with ChatActionSender(bot=message.bot, chat_id=message.chat.id, action=ChatAction.TYPING):
+                outcome = await service.review_latest(user_id)
+            await send(message, review_text(outcome), current_menu(service, user_id))
             return
 
         if command == "/next" or text == "Следующий вопрос":
@@ -286,13 +384,13 @@ def create_router(settings, service: TrainingService) -> Router:
                 await message.answer("Разбираю ответ…")
             async with ChatActionSender(bot=message.bot, chat_id=message.chat.id, action=ChatAction.TYPING):
                 feedback, active = await service.answer(user_id, message.message_id, text)
-            await send(message, feedback_text(feedback), current_menu(service, user_id))
+            await send(message, latest_report(store, user_id), current_menu(service, user_id))
             if active is None:
                 message_text = (
                     "Тренировка завершена. Прогресс сохранён без баллов."
                     if feedback.mode == "self_check"
                     else "Тренировка завершена. Результаты сохранены в «Мой прогресс». "
-                         "Если последний разбор ошибочен, отметь его командой /flag."
+                         "Чтобы перепроверить последний ответ, нажми /flag."
                 )
                 await send(message, message_text, current_menu(service, user_id))
             return
