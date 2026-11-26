@@ -156,3 +156,5 @@ python3 -m venv .venv
 - Дауэр Владислав Романович - https://github.com/vladislavdauer
 
 Проект для курса «Мультиагентные системы / LLM Agents».
+
+
