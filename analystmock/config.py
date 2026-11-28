@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -20,6 +21,7 @@ class Settings:
     hh_app_token: str = field(default="", repr=False)
     hh_user_agent: str = ""
     public_access: bool = False
+    mini_app_url: str = ""
 
 
 def load_settings() -> Settings:
@@ -55,6 +57,12 @@ def load_settings() -> Settings:
     hh_user_agent = os.getenv("HH_USER_AGENT", "").strip()
     if hh_app_token and (not hh_user_agent or not hh_user_agent.isascii()):
         raise ValueError("Укажи HH_USER_AGENT латиницей с названием приложения и контактным email.")
+    mini_app_url = os.getenv("MINI_APP_URL", "").strip().rstrip("/")
+    if mini_app_url:
+        url = urlsplit(mini_app_url)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.path or url.query or url.fragment):
+            raise ValueError("MINI_APP_URL должен быть HTTPS-адресом приложения без пути и параметров.")
     return Settings(
         telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
@@ -67,4 +75,5 @@ def load_settings() -> Settings:
         hh_app_token=hh_app_token,
         hh_user_agent=hh_user_agent,
         public_access=os.getenv("PUBLIC_ACCESS", "").strip().lower() in {"1", "true"},
+        mini_app_url=mini_app_url,
     )

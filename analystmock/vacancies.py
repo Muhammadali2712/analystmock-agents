@@ -8,6 +8,11 @@ import httpx
 
 MIN_ANSWERS = 3
 CONFIRMATION_SCORE = 8.0
+SEARCH_LOCATIONS = {
+    "moscow": ("1", False),
+    "remote": (None, True),
+    "all": (None, False),
+}
 SkillPriority = Literal["required", "preferred", "unspecified"]
 SkillState = Literal["confirmed", "practice", "unmeasured"]
 SKILL_PATTERNS = {

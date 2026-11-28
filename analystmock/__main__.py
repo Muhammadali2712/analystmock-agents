@@ -2,8 +2,10 @@ import argparse
 import asyncio
 import logging
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 
 from analystmock.ai import AIUnavailable, OllamaTrainer, OpenAITrainer
 from analystmock.benchmark import run_benchmark
@@ -13,6 +15,7 @@ from analystmock.db import Store
 from analystmock.service import TrainingService
 from analystmock.sql_bank import make_sql_quiz
 from analystmock.vacancies import HeadHunter
+from analystmock.webapp import create_web_app
 
 
 def make_trainer(settings):
@@ -46,6 +49,7 @@ async def run(settings) -> None:
     store = Store(settings.database_path)
     trainer = None
     headhunter = None
+    web_runner = None
     try:
         trainer = make_trainer(settings)
         if settings.hh_app_token:
@@ -77,6 +81,20 @@ async def run(settings) -> None:
             BotCommand(command="me", description="Мой Telegram ID"),
             BotCommand(command="help", description="Как пользоваться ботом"),
         ])
+        if settings.mini_app_url:
+            identity = await bot.me()
+            app = create_web_app(settings, store, headhunter, identity.username)
+            web_runner = web.AppRunner(app, access_log=None)
+            await web_runner.setup()
+            await web.TCPSite(web_runner, "0.0.0.0", 8080).start()
+            try:
+                await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                    text="Кабинет",
+                    web_app=WebAppInfo(url=settings.mini_app_url),
+                ))
+                logging.info("Mini App started on port 8080. Telegram menu button configured.")
+            except TelegramAPIError as exc:
+                logging.warning("Mini App menu button could not be configured: %s", type(exc).__name__)
         logging.info(
             "AnalystMock started. Provider: %s. Public access: %s. Allowed participants: %d",
             settings.provider,
@@ -85,6 +103,8 @@ async def run(settings) -> None:
         )
         await dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"], close_bot_session=False)
     finally:
+        if web_runner:
+            await web_runner.cleanup()
         store.close()
         if trainer:
             await trainer.close()
@@ -111,6 +131,7 @@ def main() -> None:
             print("Ключ OpenAI:", "задан" if settings.openai_api_key else "не задан")
             print("Токен hh.ru:", "задан" if settings.hh_app_token else "не задан")
             print("Публичный доступ:", "включён" if settings.public_access else "выключен")
+            print("Mini App:", settings.mini_app_url or "не включено")
             print("Участников в списке доступа:", len(settings.allowed_user_ids))
             print("Модель:", settings.model)
             print("Лимит AI-запросов на участника в сутки:", settings.daily_request_limit)

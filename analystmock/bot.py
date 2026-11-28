@@ -12,7 +12,14 @@ from analystmock.ai import AIUnavailable
 from analystmock.db import Store
 from analystmock.models import TOPICS, Feedback, ReviewOutcome
 from analystmock.service import TrainingService, UserNotice
-from analystmock.vacancies import MIN_ANSWERS, HeadHunter, Recommendation, VacancyUnavailable, rank_vacancies
+from analystmock.vacancies import (
+    MIN_ANSWERS,
+    SEARCH_LOCATIONS,
+    HeadHunter,
+    Recommendation,
+    VacancyUnavailable,
+    rank_vacancies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +43,9 @@ TOPIC_MENU = keyboard([["SQL", "Статистика"], ["A/B-тесты", "Пр
 ANSWER_MENU = keyboard([["Мой прогресс", "История"], ["Завершить тренировку"]])
 NEXT_MENU = keyboard([["Следующий вопрос"], ["Ошибка в разборе", "Последний разбор"], ["Завершить тренировку"]])
 VACANCY_FILTERS = {
-    "Вакансии в Москве": ("1", False),
-    "Удалённые вакансии": (None, True),
-    "Вакансии в любом городе": (None, False),
+    "Вакансии в Москве": SEARCH_LOCATIONS["moscow"],
+    "Удалённые вакансии": SEARCH_LOCATIONS["remote"],
+    "Вакансии в любом городе": SEARCH_LOCATIONS["all"],
 }
 VACANCY_MENU = keyboard([list(VACANCY_FILTERS)[:2], ["Вакансии в любом городе"], ["Назад"]])
 
@@ -256,15 +263,12 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
     router.message.outer_middleware(access)
     router.callback_query.outer_middleware(access)
 
-    @router.callback_query(F.data.startswith("practice:"))
-    async def practice_vacancy(callback: CallbackQuery):
-        user_id = callback.from_user.id
-        message = callback.message
+    async def start_vacancy(message: Message, user_id: int, vacancy_id: str):
         if service.store.active(user_id):
             raise UserNotice("Заверши текущую тренировку перед запуском новой.")
         if headhunter is None:
             raise UserNotice("Для подбора вакансий подключи API hh.ru.")
-        vacancy = await headhunter.vacancy(callback.data.split(":", 1)[1])
+        vacancy = await headhunter.vacancy(vacancy_id)
         if vacancy is None:
             raise UserNotice("Вакансия закрыта или недоступна. Попробуй обновить подборку.")
         await message.answer("Готовлю вопросы по вакансии…")
@@ -272,12 +276,25 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
             session = await service.start(user_id, "По вакансии", vacancy.training_text)
         await show_question(message, session)
 
+    @router.callback_query(F.data.startswith("practice:"))
+    async def practice_vacancy(callback: CallbackQuery):
+        await start_vacancy(callback.message, callback.from_user.id, callback.data.split(":", 1)[1])
+
     @router.message()
     async def handle(message: Message):
         user_id = message.from_user.id
         text = (message.text or "").strip()
-        command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
+        parts = text.split(maxsplit=1)
+        command = parts[0].split("@")[0] if parts else ""
         store = service.store
+
+        if command == "/start" and len(parts) == 2:
+            payload = parts[1]
+            if payload.startswith("job_"):
+                await start_vacancy(message, user_id, payload.removeprefix("job_"))
+                return
+            if payload == "train" and store.active(user_id) is None:
+                text, command = "Быстрая тренировка", ""
 
         if not text:
             await message.answer("Пока принимаю только текст. Пришли ответ одним сообщением.")

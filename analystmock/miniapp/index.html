@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AnalystMock</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="logo">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>AnalystMock</span>
+      </div>
+      <div class="identity">
+        <span id="demo-note" class="demo-note" hidden>Демо</span>
+        <span id="avatar" class="avatar" aria-hidden="true">AM</span>
+      </div>
+    </header>
+
+    <section id="gate" class="card notice" aria-live="polite">
+      <h1 id="gate-title">Открываем кабинет</h1>
+      <p id="gate-text">Загружаем результаты тренировок…</p>
+      <a id="gate-link" class="button primary" href="https://t.me/AnalystMockBot" hidden>Открыть бота</a>
+      <button id="retry" class="button primary" hidden>Повторить</button>
+    </section>
+
+    <div id="app" hidden>
+      <section id="overview">
+        <div class="hero">
+          <img class="hero-art" src="hero.webp" alt="" decoding="async">
+          <div class="hero-content">
+            <p class="role">Product Analyst</p>
+            <h1 id="greeting">Твой прогресс</h1>
+            <p class="hero-copy">Три вопроса с разбором ответов.</p>
+            <a id="training" class="button hero-action" href="https://t.me/AnalystMockBot">Начать тренировку</a>
+          </div>
+        </div>
+        <div class="stats card" aria-label="Результаты тренировок">
+          <div class="stat"><span>Тренировок</span><strong id="completed">0</strong></div>
+          <div class="stat"><span>Ответов</span><strong id="answers">0</strong></div>
+          <div class="stat"><span>Средний балл</span><strong id="average">—</strong></div>
+        </div>
+        <h2 class="section-head">История тренировок</h2>
+        <div id="history" class="stack"></div>
+      </section>
+
+      <section id="skills" hidden>
+        <h1>Мои навыки</h1>
+        <p class="intro">Навык подтверждается по трём и более бесспорным ответам со средним баллом от 8 из 10.</p>
+        <div id="skill-cards" class="stack"></div>
+      </section>
+
+      <section id="vacancies" hidden>
+        <h1>Вакансии</h1>
+        <p class="intro">Свежие вакансии Product Analyst на hh.ru и совпадения с твоими навыками.</p>
+        <div id="filters" class="filters" role="group" aria-label="Где искать">
+          <button data-scope="all" aria-pressed="true">Все города</button>
+          <button data-scope="moscow" aria-pressed="false">Москва</button>
+          <button data-scope="remote" aria-pressed="false">Удалённо</button>
+        </div>
+        <div id="jobs" class="stack" aria-live="polite"></div>
+      </section>
+
+      <nav class="nav" aria-label="Разделы">
+        <button data-page="overview" aria-controls="overview" aria-current="page">
+          <span class="icon icon-overview" aria-hidden="true"></span>Обзор
+        </button>
+        <button data-page="skills" aria-controls="skills">
+          <span class="icon icon-skills" aria-hidden="true"></span>Навыки
+        </button>
+        <button data-page="vacancies" aria-controls="vacancies">
+          <span class="icon icon-vacancies" aria-hidden="true"></span>Вакансии
+        </button>
+      </nav>
+    </div>
+  </main>
+</body>
+</html>
