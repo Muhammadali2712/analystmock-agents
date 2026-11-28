@@ -12,7 +12,7 @@ from analystmock.ai import AIUnavailable
 from analystmock.db import Store
 from analystmock.models import TOPICS, Feedback, ReviewOutcome
 from analystmock.service import TrainingService, UserNotice
-from analystmock.vacancies import HeadHunter, Recommendation, VacancyUnavailable, rank_vacancies
+from analystmock.vacancies import MIN_ANSWERS, HeadHunter, Recommendation, VacancyUnavailable, rank_vacancies
 
 logger = logging.getLogger(__name__)
 
@@ -229,14 +229,23 @@ async def show_progress(message: Message, service: TrainingService, user_id: int
 def vacancy_text(recommendation: Recommendation) -> str:
     vacancy = recommendation.vacancy
     lines = [vacancy.title, " · ".join(item for item in (vacancy.employer, vacancy.city) if item)]
-    for title, topics in (
-        ("Хорошие результаты", recommendation.strengths),
-        ("Стоит повторить", recommendation.practice),
-        ("Мало данных", recommendation.unmeasured),
+    for priority, title in (
+        ("required", "Обязательные навыки из описания"),
+        ("preferred", "Будет плюсом"),
+        ("unspecified", "Обязательность не определена"),
     ):
-        if topics:
-            lines.append(f"{title}: {', '.join(topics)}")
-    if not vacancy.skills:
+        matches = [match for match in recommendation.matches if match.priority == priority]
+        if not matches:
+            continue
+        lines.extend(("", title))
+        for match in matches:
+            if match.state == "unmeasured":
+                details = f"мало данных, ответов {match.answer_count} из {MIN_ANSWERS}"
+            else:
+                state = "подтверждено тренировками" if match.state == "confirmed" else "стоит подтянуть"
+                details = f"{state}, {match.average:.1f}/10, ответов {match.answer_count}"
+            lines.append(f"• {match.name} - {details}")
+    if not recommendation.matches:
         lines.append("Сравни требования напрямую по ссылке.")
     return "\n".join(lines)
 
@@ -333,7 +342,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                 await send(message, "По этим фильтрам свежих вакансий пока нет.", VACANCY_MENU)
                 return
             intro = "Свежие вакансии продуктового аналитика"
-            if not any(item.strengths or item.practice for item in recommendations):
+            if not any(match.state != "unmeasured" for item in recommendations for match in item.matches):
                 intro += "\nПока мало данных для сравнения, поэтому показываю по свежести."
             await send(message, intro, VACANCY_MENU)
             for recommendation in recommendations:

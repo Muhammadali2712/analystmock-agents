@@ -2,7 +2,8 @@ import unittest
 
 import httpx
 
-from analystmock.vacancies import HeadHunter, Vacancy, rank_vacancies
+from analystmock.bot import vacancy_text
+from analystmock.vacancies import HeadHunter, Vacancy, description_skill_priorities, rank_vacancies
 
 
 class RankingTests(unittest.TestCase):
@@ -15,8 +16,59 @@ class RankingTests(unittest.TestCase):
             {"topic": "A/B-тесты", "count": 5, "average": 8.5},
         ]
         first = rank_vacancies([sql, experiment], mostly_sql)[0]
-        self.assertEqual((first.vacancy.id, first.strengths, first.unmeasured), ("1", ("SQL",), ("Python",)))
+        self.assertEqual(first.vacancy.id, "1")
+        self.assertEqual({skill.name: skill.state for skill in first.matches}, {"SQL": "confirmed", "Python": "unmeasured"})
         self.assertEqual(rank_vacancies([sql, experiment], mostly_experiments)[0].vacancy.id, "2")
+
+    def test_unknown_preferred_skill_does_not_lower_vacancy(self):
+        with_preference = Vacancy(
+            "1", "Аналитик", "Компания А", "Москва", "", ("SQL", "Python"),
+            required_skills=("SQL",), preferred_skills=("Python",),
+        )
+        without_preference = Vacancy(
+            "2", "Аналитик", "Компания Б", "Москва", "", ("SQL",), required_skills=("SQL",),
+        )
+        topics = [{"topic": "SQL", "count": 4, "average": 9}, {"topic": "Python", "count": 1, "average": 10}]
+        ranked = rank_vacancies([with_preference, without_preference], topics)
+        self.assertEqual([item.vacancy.id for item in ranked], ["1", "2"])
+        self.assertIn("SQL - подтверждено тренировками, 9.0/10, ответов 4", vacancy_text(ranked[0]))
+        self.assertIn("Будет плюсом\n• Python - мало данных, ответов 1 из 3", vacancy_text(ranked[0]))
+
+    def test_known_gap_is_distinct_from_unknown_requirement(self):
+        vacancy_a = Vacancy("1", "Аналитик", "Компания А", "", "", ("Статистика",), ("Статистика",))
+        vacancy_b = Vacancy("2", "Аналитик", "Компания Б", "", "", ("Python",), ("Python",))
+        vacancy_c = Vacancy("3", "Аналитик", "Компания В", "", "", ("SQL", "Excel"), ("SQL",), ("Excel",))
+        topics = [
+            {"topic": "Статистика", "count": 4, "average": 5},
+            {"topic": "SQL", "count": 3, "average": 8},
+        ]
+        ranked = rank_vacancies([vacancy_a, vacancy_b, vacancy_c], topics)
+        self.assertEqual([item.vacancy.id for item in ranked], ["3", "2", "1"])
+        self.assertEqual(ranked[1].matches[0].state, "unmeasured")
+        self.assertEqual(ranked[2].matches[0].state, "practice")
+        self.assertEqual([item.vacancy.id for item in rank_vacancies([vacancy_a, vacancy_b, vacancy_c], [])], ["1", "2", "3"])
+
+    def test_confirmed_preference_breaks_a_tie_on_required_skills(self):
+        baseline = Vacancy("1", "Аналитик", "Компания А", "", "", ("SQL",), required_skills=("SQL",))
+        with_preference = Vacancy(
+            "2", "Аналитик", "Компания Б", "", "", ("SQL", "Python"),
+            required_skills=("SQL",), preferred_skills=("Python",),
+        )
+        unknown_requirement = Vacancy(
+            "3", "Аналитик", "Компания В", "", "", ("Excel", "SQL", "Python"),
+            required_skills=("Excel",), preferred_skills=("SQL", "Python"),
+        )
+        topics = [{"topic": skill, "count": 3, "average": 9} for skill in ("SQL", "Python")]
+        ranked = rank_vacancies([unknown_requirement, baseline, with_preference], topics)
+        self.assertEqual([item.vacancy.id for item in ranked], ["2", "1", "3"])
+
+    def test_ambiguous_priority_and_excluded_skill_are_not_required(self):
+        priorities = description_skill_priorities([
+            "Требования: SQL, Python будет плюсом",
+            "Excel не требуется.",
+            "Что предстоит делать: работать с Power BI.",
+        ])
+        self.assertEqual(priorities, {"SQL": "unspecified", "Python": "unspecified", "BI": "unspecified"})
 
 
 class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
@@ -32,7 +84,9 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
                     {"id": "103", "name": "Продуктовый аналитик", "archived": True},
                 ]})
             return httpx.Response(200, json={
-                "name": "Product Analyst", "description": "<p>Проводить A/B-тесты.</p>",
+                "name": "Product Analyst",
+                "description": "<h3>Требования:</h3><ul><li>Уверенный SQL</li><li>Python будет плюсом</li></ul>"
+                               "<h3>Обязанности:</h3><p>Проводить A/B-тесты.</p>",
                 "key_skills": [{"name": "PostgreSQL"}], "archived": False,
             })
 
@@ -46,5 +100,7 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([request.url.path for request in requests], ["/vacancies", "/vacancies/101"])
         self.assertEqual(requests[0].url.params["work_format"], "REMOTE")
         self.assertEqual(requests[0].url.params["area"], "1")
-        self.assertEqual(vacancies[0].skills, ("SQL", "A/B-тесты"))
-        self.assertEqual(vacancies[0].description, "Проводить A/B-тесты.")
+        self.assertEqual(vacancies[0].skills, ("SQL", "A/B-тесты", "Python"))
+        self.assertEqual(vacancies[0].required_skills, ("SQL",))
+        self.assertEqual(vacancies[0].preferred_skills, ("Python",))
+        self.assertIn("Проводить A/B-тесты.", vacancies[0].description)

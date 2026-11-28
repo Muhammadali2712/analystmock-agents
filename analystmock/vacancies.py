@@ -2,10 +2,14 @@ import asyncio
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Literal
 
 import httpx
 
 MIN_ANSWERS = 3
+CONFIRMATION_SCORE = 8.0
+SkillPriority = Literal["required", "preferred", "unspecified"]
+SkillState = Literal["confirmed", "practice", "unmeasured"]
 SKILL_PATTERNS = {
     "SQL": r"\bsql\b|\bpostgresql\b|\bclickhouse\b",
     "Статистика": r"статистик|\bstatistics\b|матстат|теори[яию] вероятност",
@@ -17,6 +21,34 @@ SKILL_PATTERNS = {
 }
 VACANCY_ID = re.compile(r"[0-9]{1,14}")
 SENIOR_TITLE = re.compile(r"\b(middle|senior|lead|руководитель|старший|ведущий|главный)\b", re.IGNORECASE)
+DESCRIPTION_BLOCKS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "ul"})
+SECTION_PRIORITIES: dict[str, SkillPriority] = {
+    "требования": "required",
+    "требования к кандидату": "required",
+    "обязательные требования": "required",
+    "что мы ожидаем": "required",
+    "что мы ожидаем от вас": "required",
+    "requirements": "required",
+    "будет плюсом": "preferred",
+    "будет преимуществом": "preferred",
+    "преимуществом будет": "preferred",
+    "пожелания": "preferred",
+    "желательно": "preferred",
+    "nice to have": "preferred",
+    "обязанности": "unspecified",
+    "задачи": "unspecified",
+    "что предстоит делать": "unspecified",
+    "условия": "unspecified",
+    "мы предлагаем": "unspecified",
+    "responsibilities": "unspecified",
+    "what we offer": "unspecified",
+}
+PREFERRED_SKILL = re.compile(
+    r"\b(?:буд(?:ет|ут) (?:плюсом|преимуществом)|(?:плюсом|преимуществом) будет|"
+    r"желательн\w*|приветству\w*|опциональн\w*|nice to have)\b"
+)
+REQUIRED_SKILL = re.compile(r"\b(?:обязател\w*|must have)\b")
+NEGATED_REQUIREMENT = re.compile(r"\bне (?:обязател\w*|требует\w*|нуж\w*)\b")
 
 
 class VacancyUnavailable(Exception):
@@ -31,6 +63,50 @@ class VacancyDescription(HTMLParser):
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
 
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in DESCRIPTION_BLOCKS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in DESCRIPTION_BLOCKS:
+            self.parts.append("\n")
+
+    def lines(self) -> list[str]:
+        normalized = [" ".join(line.split()) for line in "".join(self.parts).splitlines()]
+        return [line for line in normalized if line]
+
+
+def skill_names(text: str) -> tuple[str, ...]:
+    normalized = text.casefold()
+    return tuple(skill for skill, pattern in SKILL_PATTERNS.items() if re.search(pattern, normalized))
+
+
+def description_skill_priorities(lines: list[str]) -> dict[str, SkillPriority]:
+    result: dict[str, SkillPriority] = {}
+    section: SkillPriority = "unspecified"
+    for line in lines:
+        for part in line.split(";"):
+            text = part.strip(" \t-–—•").casefold()
+            heading, _, details = text.partition(":")
+            if heading.strip() in SECTION_PRIORITIES:
+                section = SECTION_PRIORITIES[heading.strip()]
+                text = details.strip()
+            skills = skill_names(text)
+            preferred = PREFERRED_SKILL.search(text)
+            if preferred:
+                priority = "unspecified" if len(skills) > 1 and preferred.start() > 0 else "preferred"
+            elif NEGATED_REQUIREMENT.search(text):
+                continue
+            elif REQUIRED_SKILL.search(text):
+                priority = "required"
+            else:
+                priority = section
+            for skill in skills:
+                previous = result.get(skill)
+                if previous is None or priority == "required" or (priority == "preferred" and previous == "unspecified"):
+                    result[skill] = priority
+    return result
+
 
 @dataclass(frozen=True)
 class Vacancy:
@@ -40,6 +116,8 @@ class Vacancy:
     city: str
     description: str
     skills: tuple[str, ...]
+    required_skills: tuple[str, ...] = ()
+    preferred_skills: tuple[str, ...] = ()
 
     @property
     def url(self) -> str:
@@ -52,28 +130,49 @@ class Vacancy:
 
 
 @dataclass(frozen=True)
+class SkillMatch:
+    name: str
+    priority: SkillPriority
+    answer_count: int
+    average: float | None
+
+    @property
+    def state(self) -> SkillState:
+        if self.answer_count < MIN_ANSWERS or self.average is None:
+            return "unmeasured"
+        return "confirmed" if self.average >= CONFIRMATION_SCORE else "practice"
+
+
+@dataclass(frozen=True)
 class Recommendation:
     vacancy: Vacancy
-    strengths: tuple[str, ...]
-    practice: tuple[str, ...]
-    unmeasured: tuple[str, ...]
-    score: float
+    matches: tuple[SkillMatch, ...]
+
+
+def recommendation_rank(recommendation: Recommendation) -> tuple[bool, bool, int, int, int]:
+    required = [match for match in recommendation.matches if match.priority == "required"]
+    confirmed_required = sum(match.state == "confirmed" for match in required)
+    return (
+        bool(required) and confirmed_required == len(required),
+        not any(match.state == "practice" for match in required),
+        confirmed_required,
+        sum(match.state == "confirmed" for match in recommendation.matches if match.priority == "preferred"),
+        sum(match.state == "confirmed" for match in recommendation.matches if match.priority == "unspecified"),
+    )
 
 
 def rank_vacancies(vacancies: list[Vacancy], topics: list[dict]) -> list[Recommendation]:
-    evidence = {row["topic"]: row["average"] for row in topics if row["count"] >= MIN_ANSWERS}
+    evidence = {row["topic"]: (row["count"], row["average"]) for row in topics}
     recommendations = []
     for vacancy in vacancies:
-        skills = dict.fromkeys(vacancy.skills)
-        grades = {skill: evidence[skill] for skill in skills if skill in evidence}
-        recommendations.append(Recommendation(
-            vacancy=vacancy,
-            strengths=tuple(skill for skill, score in grades.items() if score >= 8),
-            practice=tuple(skill for skill, score in grades.items() if score < 8),
-            unmeasured=tuple(skill for skill in skills if skill not in grades),
-            score=sum(grades.values()) / (10 * len(skills)) if skills else 0,
-        ))
-    return sorted(recommendations, key=lambda recommendation: recommendation.score, reverse=True)
+        priorities: dict[str, SkillPriority] = dict.fromkeys(vacancy.preferred_skills, "preferred")
+        priorities.update(dict.fromkeys(vacancy.required_skills, "required"))
+        matches = []
+        for skill in dict.fromkeys(vacancy.skills):
+            count, average = evidence.get(skill, (0, None))
+            matches.append(SkillMatch(skill, priorities.get(skill, "unspecified"), count, average))
+        recommendations.append(Recommendation(vacancy=vacancy, matches=tuple(matches)))
+    return sorted(recommendations, key=recommendation_rank, reverse=True)
 
 
 class HeadHunter:
@@ -114,13 +213,17 @@ class HeadHunter:
         parser = VacancyDescription()
         parser.feed(data.get("description") or "")
         parser.close()
-        description = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
+        lines = parser.lines()
+        description = " ".join(lines)
         key_skills = [item["name"] for item in data.get("key_skills") or [] if item.get("name")]
-        text = " ".join([*key_skills, description]).casefold()
-        skills = tuple(skill for skill, pattern in SKILL_PATTERNS.items() if re.search(pattern, text))
+        skills_from_list = set(skill_names(" ".join(key_skills)))
+        priorities = description_skill_priorities(lines)
+        skills = tuple(skill for skill in SKILL_PATTERNS if skill in skills_from_list or skill in priorities)
         return Vacancy(
             vacancy_id, data["name"], (data.get("employer") or {}).get("name", "Компания не указана"),
             (data.get("area") or {}).get("name", ""), description, skills,
+            required_skills=tuple(skill for skill in skills if priorities.get(skill) == "required"),
+            preferred_skills=tuple(skill for skill in skills if priorities.get(skill) == "preferred"),
         )
 
     async def search(self, area: str | None, remote: bool) -> list[Vacancy]:
