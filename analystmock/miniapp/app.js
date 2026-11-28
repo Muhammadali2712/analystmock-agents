@@ -21,11 +21,14 @@ const topics = [
 ];
 const demoProfile = {
   name: "Анна", bot: "AnalystMockBot", completed: 3, answers: 9, average: 8,
-  topics, vacancies_enabled: true,
+  topics, vacancies_enabled: true, focus: "Статистика", uncertain: 0, flagged: 0,
+  training: {
+    active: null, report: null, modes: [...topics.map((topic) => topic.name), MIXED_TRAINING, VACANCY_TRAINING],
+  },
   history: [
-    { label: "SQL", created_at: "2026-11-28 12:00:00", status: "completed", answered: 3, average: 9 },
-    { label: "Статистика", created_at: "2026-11-26 14:00:00", status: "completed", answered: 3, average: 6.7 },
-    { label: "Смешанная тренировка", created_at: "2026-11-23 10:00:00", status: "completed", answered: 3, average: 8.3 },
+    { id: 3, label: "SQL", created_at: "2026-11-28 12:00:00", status: "completed", answered: 3, average: 9 },
+    { id: 2, label: "Статистика", created_at: "2026-11-26 14:00:00", status: "completed", answered: 3, average: 6.7 },
+    { id: 1, label: "Смешанная тренировка", created_at: "2026-11-23 10:00:00", status: "completed", answered: 3, average: 8.3 },
   ],
 };
 const demoJobs = [
@@ -54,25 +57,21 @@ function notice(title, detail) {
   return node;
 }
 
-function chatLink(link, payload) {
-  link.href = `https://t.me/${profile.bot}${!demo && payload ? `?start=${payload}` : ""}`;
-  if (!tg?.initData) return;
-  link.addEventListener("click", (event) => {
-    event.preventDefault();
-    tg.openTelegramLink(link.href);
-  });
-}
-
 function renderProfile() {
   $("greeting").textContent = profile.name ? `Привет, ${profile.name}!` : "Твой прогресс";
   $("avatar").textContent = Array.from(profile.name.trim())[0]?.toLocaleUpperCase("ru") || "AM";
   $("completed").textContent = number.format(profile.completed);
   $("answers").textContent = number.format(profile.answers);
   $("average").textContent = score(profile.average);
-  const training = $("training");
-  const active = profile.history.some((session) => session.status === "active");
-  training.textContent = active ? "Продолжить тренировку" : "Начать тренировку";
-  chatLink(training, "train");
+  $("training").textContent = profile.training.active ? "Продолжить тренировку" : "Начать тренировку";
+  $("last-review").hidden = !profile.training.report;
+  $("telegram-id").hidden = !profile.telegram_id;
+  $("telegram-id").textContent = profile.telegram_id ? `Твой Telegram ID: ${profile.telegram_id}` : "";
+  $("processing-info").textContent = demo
+    ? "В деморежиме используются примеры."
+    : profile.provider === "openai"
+      ? "Ответы отправляются в OpenAI для разбора. Не добавляй пароли и конфиденциальные данные."
+      : "Ответы обрабатывает Ollama. Не добавляй пароли и конфиденциальные данные.";
 
   const history = profile.history.map((session) => {
     const row = element("article", "card history-card");
@@ -108,15 +107,35 @@ function renderProfile() {
     card.append(heading, bar, footer);
     return card;
   }));
+  const details = $("progress-details");
+  details.replaceChildren();
+  if (profile.focus) {
+    details.append(notice("Что повторить", `Самый низкий средний балл сейчас по теме «${profile.focus}».`));
+  }
+  if (profile.trend) {
+    details.append(notice("Динамика оценок",
+      `Последние 5 ответов — ${score(profile.trend.last)}. Предыдущие 5 — ${score(profile.trend.prior)}.`));
+  }
+  if (profile.uncertain || profile.flagged) {
+    details.append(notice("Вне среднего балла",
+      `Без автоматической оценки — ${profile.uncertain}. Спорных оценок — ${profile.flagged}.`));
+  }
 }
 
-async function api(path, signal) {
-  const response = await fetch(`api/${path}`, { method: "POST", body: tg.initData, cache: "no-store", signal });
+async function api(path, { signal, command } = {}) {
+  const request = { method: "POST", body: tg.initData, cache: "no-store", signal };
+  if (command) {
+    request.headers = { "Content-Type": "application/json" };
+    request.body = JSON.stringify({ ...command, init_data: tg.initData });
+  }
+  const response = await fetch(`api/${path}`, request);
   if (response.status === 401) throw new Error("Закрой и снова открой приложение в Telegram.");
   if (response.status === 403) throw new Error("Этот аккаунт пока не получил доступ к боту.");
   if (!response.ok) {
     const details = await response.json().catch(() => null);
-    throw new Error(details?.error || "Сервер временно недоступен.");
+    const error = new Error(details?.error || "Сервер временно недоступен.");
+    error.profile = details?.profile;
+    throw error;
   }
   return response.json();
 }
@@ -140,8 +159,8 @@ function jobCard(job) {
     card.append(group);
   }
   if (!job.matches.length) card.append(element("p", "meta", "Открой описание вакансии, чтобы сверить требования."));
+  const actions = element("div", "job-actions");
   if (!demo) {
-    const actions = element("div", "job-actions");
     const view = element("a", "button secondary", "Смотреть на hh.ru");
     view.href = `https://hh.ru/vacancy/${encodeURIComponent(job.id)}`;
     view.target = "_blank";
@@ -150,11 +169,14 @@ function jobCard(job) {
       event.preventDefault();
       tg.openLink(view.href);
     });
-    const practice = element("a", "button primary", "Тренировка");
-    chatLink(practice, `job_${encodeURIComponent(job.id)}`);
-    actions.append(view, practice);
-    card.append(actions);
+    actions.append(view);
   }
+  if (profile.training.modes.includes(VACANCY_TRAINING)) {
+    actions.append(actionButton("Тренировка по вакансии", "button primary", () => {
+      train({ action: "start_vacancy", vacancy_id: job.id });
+    }));
+  }
+  if (actions.childElementCount) card.append(actions);
   return card;
 }
 
@@ -177,7 +199,7 @@ async function loadJobs(scope) {
     const locationName = { moscow: "Москва", remote: "Удалённо" }[scope];
     const items = demo
       ? demoJobs.filter((job) => !locationName || job.city === locationName)
-      : (await api(`vacancies?scope=${encodeURIComponent(scope)}`, controller.signal)).items;
+      : (await api(`vacancies?scope=${encodeURIComponent(scope)}`, { signal: controller.signal })).items;
     if (controller.signal.aborted) return;
     jobs.replaceChildren(...(items.length
       ? items.map(jobCard)
@@ -192,19 +214,24 @@ async function loadJobs(scope) {
   }
 }
 
+function showPage(page) {
+  for (const tab of document.querySelectorAll("[data-page]")) {
+    const selected = tab.dataset.page === page;
+    $(tab.dataset.page).hidden = !selected;
+    if (selected) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  window.scrollTo(0, 0);
+  if (page === "vacancies" && !jobsOpened) {
+    jobsOpened = true;
+    loadJobs(currentScope || "all");
+  }
+}
+
 for (const button of document.querySelectorAll("[data-page]")) {
   button.addEventListener("click", () => {
-    for (const tab of document.querySelectorAll("[data-page]")) {
-      const selected = tab === button;
-      $(tab.dataset.page).hidden = !selected;
-      if (selected) tab.setAttribute("aria-current", "page");
-      else tab.removeAttribute("aria-current");
-    }
-    window.scrollTo(0, 0);
-    if (button.dataset.page === "vacancies" && !jobsOpened) {
-      jobsOpened = true;
-      loadJobs("all");
-    }
+    if (button.dataset.page === "practice") viewTraining();
+    else showPage(button.dataset.page);
   });
 }
 for (const button of document.querySelectorAll("[data-scope]")) {
@@ -234,6 +261,7 @@ async function start() {
   try {
     profile = demo ? demoProfile : await api("overview");
     renderProfile();
+    renderTraining();
     $("demo-note").hidden = !demo;
     $("gate").hidden = true;
     $("app").hidden = false;
@@ -245,6 +273,8 @@ async function start() {
 }
 
 $("retry").addEventListener("click", start);
+$("training").addEventListener("click", beginQuickTraining);
+$("last-review").addEventListener("click", () => viewTraining("report"));
 theme();
 tg?.onEvent("themeChanged", theme);
 tg?.ready();

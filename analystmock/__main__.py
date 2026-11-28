@@ -83,7 +83,7 @@ async def run(settings) -> None:
         ])
         if settings.mini_app_url:
             identity = await bot.me()
-            app = create_web_app(settings, store, headhunter, identity.username)
+            app = create_web_app(settings, service, headhunter, identity.username)
             web_runner = web.AppRunner(app, access_log=None)
             await web_runner.setup()
             await web.TCPSite(web_runner, "0.0.0.0", 8080).start()

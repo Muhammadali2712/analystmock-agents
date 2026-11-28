@@ -1,14 +1,21 @@
+import asyncio
 import hashlib
 import hmac
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from analystmock.db import Store
+from analystmock.models import Feedback, IndependentReview, Question, Quiz
+from analystmock.service import TrainingService
+from analystmock.vacancies import Vacancy
 from analystmock.webapp import create_web_app
 
 TOKEN = "123:miniapp-test"
@@ -27,13 +34,19 @@ def signed_data(user_id=11, *, age=0):
 
 class MiniAppTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.settings = SimpleNamespace(telegram_token=TOKEN, public_access=False, allowed_user_ids={11})
+        self.settings = SimpleNamespace(
+            telegram_token=TOKEN, public_access=False, allowed_user_ids={11}, provider="openai",
+        )
         self.store = Mock()
         self.store.statistics.return_value = {
             "completed": 1, "answers": 3, "topics": [{"topic": "SQL", "count": 3, "average": 8.0}],
+            "scores": [8, 8, 8], "uncertain": 0, "flagged": 0,
         }
+        self.store.active.return_value = None
+        self.store.latest_answer.return_value = None
         self.store.history.side_effect = lambda user_id: [{"id": user_id}]
-        self.client = TestClient(TestServer(create_web_app(self.settings, self.store, None, "AnalystMockBot")))
+        service = TrainingService(self.store, None)
+        self.client = TestClient(TestServer(create_web_app(self.settings, service, None, "AnalystMockBot")))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
@@ -62,3 +75,117 @@ class MiniAppTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(link, data=signed_data(age=3601))).status, 401)
         self.assertEqual((await self.client.post(link, data=signed_data(99))).status, 403)
         self.store.statistics.assert_not_called()
+
+
+class MiniAppTrainingTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(Path(directory.name) / "training.sqlite3")
+        self.addCleanup(self.store.close)
+        quiz = Quiz(questions=[Question(
+            topic="Статистика",
+            prompt=f"Задание {position + 1}. Когда использовать медиану?",
+            reference_answer="Медиана устойчива к выбросам.",
+            criteria=["Назвать свойство медианы", "Привести пример распределения"],
+        ) for position in range(3)])
+        feedback = Feedback(
+            correctness=4, completeness=3, clarity=1, strengths=["Подход верный"], errors=[],
+            improvement="Добавь пример.", sample_answer="Медиана устойчива к выбросам.",
+            uncertain=False, uncertainty_reason="",
+        )
+        self.trainer = SimpleNamespace(
+            generate=AsyncMock(return_value=quiz),
+            grade=AsyncMock(return_value=feedback),
+            review=AsyncMock(return_value=IndependentReview(
+                **feedback.model_dump(exclude={"mode"}), reason="Баллы подтверждены.",
+            )),
+        )
+        self.service = TrainingService(self.store, self.trainer)
+        vacancy = Vacancy("12345", "Продуктовый аналитик", "Команда", "Москва",
+                          "Готовить отчёты по продукту и анализировать данные пользователей.", ("SQL",))
+        self.headhunter = SimpleNamespace(vacancy=AsyncMock(return_value=vacancy))
+        settings = SimpleNamespace(
+            telegram_token=TOKEN, public_access=False, allowed_user_ids={11, 22}, provider="openai",
+        )
+        app = create_web_app(settings, self.service, self.headhunter, "AnalystMockBot")
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def act(self, action, user_id=11, expected_status=200, **values):
+        response = await self.client.post("/api/training", json={
+            "init_data": signed_data(user_id), "action": action, **values,
+        })
+        payload = await response.json()
+        self.assertEqual(response.status, expected_status, payload.get("error"))
+        return payload["profile"]
+
+    async def test_completes_three_questions_and_reviews_inside_webapp(self):
+        profile = await self.act("start", topic="Смешанная тренировка")
+        session = profile["training"]["active"]
+        self.assertEqual(session["position"], 0)
+        self.assertNotIn("reference_answer", session)
+        self.assertNotIn("criteria", session)
+        session_id = session["id"]
+        for position in range(3):
+            profile = await self.act("answer", session_id=session_id, position=position, text="Медиана устойчива.")
+            report = profile["training"]["report"]
+            self.assertIn("8/10", report["body"])
+            self.assertEqual(report["answer"], "Медиана устойчива.")
+            if position < 2:
+                self.assertTrue(profile["training"]["active"]["awaiting_next"])
+                profile = await self.act("next", session_id=session_id, position=position)
+                self.assertEqual(profile["training"]["active"]["position"], position + 1)
+
+        self.assertIsNone(profile["training"]["active"])
+        self.assertEqual(profile["completed"], 1)
+        self.assertEqual(profile["history"][0]["status"], "completed")
+        profile = await self.act("review", answer_id=report["id"])
+        self.assertIn("Баллы подтверждены", profile["training"]["report"]["body"])
+        self.assertFalse(profile["training"]["report"]["can_review"])
+        self.assertEqual(self.trainer.grade.await_count, 3)
+        self.trainer.review.assert_awaited_once()
+
+    async def test_existing_session_can_resume_and_repeated_answers_are_not_regraded(self):
+        session = await self.service.start(11, "Статистика")
+        response = await self.client.post("/api/overview", data=signed_data())
+        profile = await response.json()
+        self.assertEqual(profile["training"]["active"]["id"], session.id)
+
+        async def answer():
+            response = await self.client.post("/api/training", json={
+                "init_data": signed_data(), "action": "answer", "session_id": session.id,
+                "position": 0, "text": "Медиана устойчива.",
+            })
+            await response.read()
+            return response.status
+
+        self.assertCountEqual(await asyncio.gather(answer(), answer()), [200, 409])
+        self.trainer.grade.assert_awaited_once()
+        profile = await self.act("cancel", session_id=session.id, position=0)
+        self.assertIsNone(profile["training"]["active"])
+        self.assertEqual(profile["history"][0]["status"], "cancelled")
+        self.assertEqual(profile["answers"], 1)
+
+    async def test_another_user_or_unsigned_request_cannot_change_session(self):
+        session = await self.service.start(11, "Статистика")
+        profile = await self.act("cancel", user_id=22, expected_status=409, session_id=session.id, position=0)
+        self.assertEqual(profile["history"], [])
+        self.assertIsNone(profile["training"]["active"])
+        no_auth = await self.client.post("/api/training", json={"action": "cancel", "session_id": session.id, "position": 0})
+        self.assertEqual(no_auth.status, 401)
+        self.assertEqual(self.store.active(11).id, session.id)
+
+    async def test_starts_by_topic_and_from_vacancy_text_or_card(self):
+        for command in (
+            {"action": "start", "topic": "Статистика"},
+            {"action": "start", "topic": "По вакансии",
+             "text": "Собирать данные для еженедельных отчётов и анализировать продуктовые метрики."},
+            {"action": "start_vacancy", "vacancy_id": "12345"},
+        ):
+            profile = await self.act(**command)
+            active = profile["training"]["active"]
+            self.assertEqual(active["label"], command.get("topic", "По вакансии"))
+            await self.act("cancel", session_id=active["id"], position=0)
+        self.headhunter.vacancy.assert_awaited_once_with("12345")

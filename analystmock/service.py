@@ -1,4 +1,6 @@
 import logging
+from asyncio import Lock
+from weakref import WeakValueDictionary
 
 from analystmock.agents import Evaluator, Interviewer, Reviewer
 from analystmock.ai import AIUnavailable
@@ -26,6 +28,10 @@ class TrainingService:
         self.reviewer = Reviewer(trainer)
         self.self_check_topics = self_check_topics
         self.available_topics = available_topics
+        self._user_locks: WeakValueDictionary[int, Lock] = WeakValueDictionary()
+
+    def user_lock(self, user_id: int) -> Lock:
+        return self._user_locks.setdefault(user_id, Lock())
 
     def _reserve(self, user_id: int) -> None:
         if self.trainer is None:
@@ -94,7 +100,7 @@ class TrainingService:
             except (AIUnavailable, UserNotice) as exc:
                 logger.info("Automatic review unavailable: %s", type(exc).__name__)
                 feedback = feedback.model_copy(update={
-                    "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить через /flag.",
+                    "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить.",
                 })
             else:
                 feedback = outcome.accepted or feedback.model_copy(update={
@@ -125,4 +131,4 @@ class TrainingService:
         try:
             return await self._request_review(user_id, answer, check, "user")
         except AIUnavailable as exc:
-            raise UserNotice(f"Оценка отмечена как спорная. {exc} Для повтора нажми /flag.") from None
+            raise UserNotice(f"Оценка отмечена как спорная. {exc} Можно повторить перепроверку.") from None

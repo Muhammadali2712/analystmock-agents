@@ -212,6 +212,8 @@ p { line-height: 1.5; }
   text-align: center;
 }
 
+.button:disabled, .training-input:disabled { opacity: .62; cursor: wait; }
+
 .hero-action, .primary {
   background: var(--brand);
   color: var(--on-brand);
@@ -404,13 +406,103 @@ progress::-moz-progress-bar { border-radius: 20px; background: #78a34e; }
   margin-top: 14px;
 }
 
+.text-button {
+  min-height: 44px;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: .875rem;
+  font-weight: 700;
+  text-align: right;
+}
+
+.guide { margin-top: 10px; }
+.guide summary, .submitted-answer summary { cursor: pointer; font-weight: 700; }
+.guide p { margin-top: 8px; }
+.training-content { margin-top: 14px; }
+.training-content:empty { margin: 0; }
+
+.training-status {
+  margin: 12px 0;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--selection);
+  color: var(--accent);
+}
+
+.training-error {
+  background: var(--warm-bg);
+  color: var(--warm);
+}
+
+.mode-card, .report-card, .task-card, .training-form {
+  display: grid;
+  gap: 10px;
+}
+
+.training-form { margin-top: 4px; }
+.guide > .training-form { margin-top: 14px; }
+
+.mode-options, .training-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.mode-card > .button, .report-card > .button, .training-form .button {
+  justify-self: start;
+}
+
+.task-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.question-progress { margin: 0; }
+.input-label { font-weight: 700; }
+
+.question-text, .report-copy {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.question-text { font-size: 1.12rem; letter-spacing: normal; }
+
+.training-input {
+  width: 100%;
+  min-height: 114px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--canvas);
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.training-input:focus-visible { outline: 2px solid var(--accent); }
+
+.submitted-answer {
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--canvas);
+}
+
+.submitted-answer p { margin-top: 7px; }
+
 .nav {
   position: fixed;
   z-index: 3;
   bottom: calc(10px + var(--nav-bottom));
   left: 50%;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   width: min(624px, calc(100% - 28px));
   padding: 5px;
@@ -433,7 +525,7 @@ progress::-moz-progress-bar { border-radius: 20px; background: #78a34e; }
   border-radius: 14px;
   background: transparent;
   color: var(--muted);
-  font-size: .875rem;
+  font-size: clamp(.75rem, 3.2vw, .875rem);
   font-weight: 680;
 }
 
@@ -464,6 +556,25 @@ progress::-moz-progress-bar { border-radius: 20px; background: #78a34e; }
   inset: 4px auto 4px 8px;
   border-inline-start: 1.5px solid currentColor;
 }
+
+.icon-practice::before {
+  inset: 2px 1px 4px;
+  border: 1.5px solid currentColor;
+  border-radius: 4px;
+}
+
+.icon-practice::after {
+  left: 5px;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  border-bottom: 1.5px solid currentColor;
+  border-left: 1.5px solid currentColor;
+  background: var(--chrome);
+  transform: skewY(-35deg);
+}
+
+.nav button[aria-current="page"] .icon-practice::after { background: var(--selection); }
 
 .icon-skills::before {
   inset: 3px;

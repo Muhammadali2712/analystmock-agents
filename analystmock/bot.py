@@ -1,6 +1,4 @@
-import asyncio
 import logging
-from weakref import WeakValueDictionary
 
 from aiogram import BaseMiddleware, F, Router
 from aiogram.enums import ChatAction, ChatType
@@ -9,7 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.chat_action import ChatActionSender
 
 from analystmock.ai import AIUnavailable
-from analystmock.db import Store
+from analystmock.db import Answer, Store
 from analystmock.models import TOPICS, Feedback, ReviewOutcome
 from analystmock.service import TrainingService, UserNotice
 from analystmock.vacancies import (
@@ -128,18 +126,21 @@ def review_text(outcome: ReviewOutcome) -> str:
     return "\n\n".join(lines)
 
 
-def latest_report(store: Store, user_id: int) -> str:
-    answer = store.latest_answer(user_id)
-    if answer is None:
-        return "Разборов пока нет."
-    review = store.answer_review(user_id, answer.id)
+def answer_report(answer: Answer, review: ReviewOutcome | None) -> str:
     if review is not None:
         return review_text(review)
     if answer.flagged:
         return feedback_text(answer.feedback.model_copy(update={
-            "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить через /flag.",
+            "uncertain": True, "uncertainty_reason": "Перепроверку можно повторить.",
         }))
     return feedback_text(answer.feedback)
+
+
+def latest_report(store: Store, user_id: int) -> str:
+    answer = store.latest_answer(user_id)
+    if answer is None:
+        return "Разборов пока нет."
+    return answer_report(answer, store.answer_review(user_id, answer.id))
 
 
 def current_menu(service: TrainingService, user_id: int):
@@ -158,7 +159,6 @@ class AccessMiddleware(BaseMiddleware):
         self.allowed = allowed
         self.service = service
         self.public_access = public_access
-        self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def __call__(self, handler, event: Message | CallbackQuery, data):
         is_callback = isinstance(event, CallbackQuery)
@@ -183,8 +183,7 @@ class AccessMiddleware(BaseMiddleware):
             if message.chat.id != user_id:
                 return
             await event.answer()
-        lock = self.locks.setdefault(user_id, asyncio.Lock())
-        async with lock:
+        async with self.service.user_lock(user_id):
             try:
                 return await handler(event, data)
             except (UserNotice, AIUnavailable, VacancyUnavailable) as exc:

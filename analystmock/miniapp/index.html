@@ -6,6 +6,7 @@
   <title>AnalystMock</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="training.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -36,7 +37,7 @@
             <p class="role">Product Analyst</p>
             <h1 id="greeting">Твой прогресс</h1>
             <p class="hero-copy">Три вопроса с разбором ответов.</p>
-            <a id="training" class="button hero-action" href="https://t.me/AnalystMockBot">Начать тренировку</a>
+            <button id="training" type="button" class="button hero-action">Начать тренировку</button>
           </div>
         </div>
         <div class="stats card" aria-label="Результаты тренировок">
@@ -44,14 +45,31 @@
           <div class="stat"><span>Ответов</span><strong id="answers">0</strong></div>
           <div class="stat"><span>Средний балл</span><strong id="average">—</strong></div>
         </div>
-        <h2 class="section-head">История тренировок</h2>
+        <div class="section-head row">
+          <h2>История тренировок</h2>
+          <button id="last-review" type="button" class="text-button" hidden>Последний разбор</button>
+        </div>
         <div id="history" class="stack"></div>
+        <details class="card guide">
+          <summary>Как пользоваться</summary>
+          <p>В каждой тренировке три вопроса. Оценка учитывает правильность из 5 баллов, полноту из 3 и понятность из 2.</p>
+          <p>Если сомневаешься в оценке, нажми «Перепроверить» в разборе. Спорные оценки исключаются из среднего балла.</p>
+          <p id="processing-info"></p>
+          <p id="telegram-id" class="meta"></p>
+        </details>
+      </section>
+
+      <section id="practice" hidden>
+        <h1>Тренировка</h1>
+        <p id="training-status" class="training-status" role="status" hidden></p>
+        <div id="training-content" class="training-content stack"></div>
       </section>
 
       <section id="skills" hidden>
         <h1>Мои навыки</h1>
         <p class="intro">Навык подтверждается по трём и более бесспорным ответам со средним баллом от 8 из 10.</p>
         <div id="skill-cards" class="stack"></div>
+        <div id="progress-details" class="stack training-content"></div>
       </section>
 
       <section id="vacancies" hidden>
@@ -68,6 +86,9 @@
       <nav class="nav" aria-label="Разделы">
         <button data-page="overview" aria-controls="overview" aria-current="page">
           <span class="icon icon-overview" aria-hidden="true"></span>Обзор
+        </button>
+        <button data-page="practice" aria-controls="practice">
+          <span class="icon icon-practice" aria-hidden="true"></span>Тренировка
         </button>
         <button data-page="skills" aria-controls="skills">
           <span class="icon icon-skills" aria-hidden="true"></span>Навыки
