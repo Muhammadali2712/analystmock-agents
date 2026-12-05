@@ -5,7 +5,8 @@ from weakref import WeakValueDictionary
 from analystmock.agents import Evaluator, Interviewer, Reviewer
 from analystmock.ai import AIUnavailable
 from analystmock.db import Answer, Store
-from analystmock.models import TOPICS, Feedback, ReviewOutcome, ReviewTrigger
+from analystmock.models import Feedback, ReviewOutcome, ReviewTrigger
+from analystmock.roles import DEFAULT_ROLE, ROLES, RoleId
 from analystmock.sql_verification import SQLVerification, verify_sql
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,19 @@ class TrainingService:
     def user_lock(self, user_id: int) -> Lock:
         return self._user_locks.setdefault(user_id, Lock())
 
+    @property
+    def available_roles(self) -> tuple[RoleId, ...]:
+        return tuple(ROLES) if self.available_topics is None else (DEFAULT_ROLE,)
+
+    def select_role(self, user_id: int, role: RoleId) -> None:
+        if role not in self.available_roles:
+            raise UserNotice("Это направление сейчас недоступно.")
+        if role == self.store.selected_role(user_id):
+            return
+        if self.store.active(user_id):
+            raise UserNotice("Заверши текущую тренировку, чтобы сменить направление.")
+        self.store.set_role(user_id, role)
+
     def _reserve(self, user_id: int) -> None:
         if self.trainer is None:
             raise UserNotice("AI пока не подключён. Проверь настройки AI_PROVIDER и перезапусти бота.")
@@ -42,8 +56,10 @@ class TrainingService:
     async def start(self, user_id: int, topic: str, vacancy: str = ""):
         if self.store.active(user_id):
             raise UserNotice("У тебя уже есть тренировка. Продолжи её или заверши командой /cancel.")
-        if topic not in (*TOPICS, "Смешанная тренировка", "По вакансии"):
-            raise UserNotice("Выбери тему кнопкой в меню.")
+        role = self.store.selected_role(user_id)
+        role_topics = ROLES[role].topics
+        if topic not in (*role_topics, "Смешанная тренировка", "По вакансии"):
+            raise UserNotice("Выбери тему для своего направления.")
         if self.available_topics is not None and topic not in self.available_topics:
             raise UserNotice("Сейчас доступна тренировка по SQL с самопроверкой. Выбери SQL в меню.")
         if topic == "По вакансии":
@@ -56,10 +72,14 @@ class TrainingService:
         if topic in {"Смешанная тренировка", "По вакансии"}:
             topics = self.store.statistics(user_id)["topics"]
             focus_topics = tuple(row["topic"] for row in topics if row["average"] < 8)
-        quiz = await self.interviewer.prepare(topic, vacancy, self.store.recent_questions(user_id), focus_topics)
-        if topic in TOPICS and any(question.topic != topic for question in quiz.questions):
+        quiz = await self.interviewer.prepare(
+            topic, vacancy, self.store.recent_questions(user_id), focus_topics, role=role,
+        )
+        if any(question.topic not in role_topics for question in quiz.questions) or (
+            topic in role_topics and any(question.topic != topic for question in quiz.questions)
+        ):
             raise AIUnavailable("AI выбрал другую тему. Попробуй запустить тренировку ещё раз.")
-        return self.store.create(user_id, topic, quiz)
+        return self.store.create(user_id, topic, quiz, role=role)
 
     async def answer(self, user_id: int, message_id: int, text: str):
         if self.store.processed(user_id, message_id):
@@ -88,7 +108,7 @@ class TrainingService:
             )
         else:
             self._reserve(user_id)
-            feedback, check = await self.evaluator.assess(session.question, text.strip())
+            feedback, check = await self.evaluator.assess(session.question, text.strip(), role=session.role)
         self.store.save_answer(session, message_id, text.strip(), feedback)
         if (
             feedback.mode != "self_check" and self.reviewer.available
@@ -118,7 +138,9 @@ class TrainingService:
         if not self.reviewer.available:
             raise UserNotice("Оценка отмечена как спорная. Ревьюер сейчас недоступен.")
         self._reserve(user_id)
-        outcome = await self.reviewer.reassess(answer.question, answer.text, answer.feedback, check, trigger)
+        outcome = await self.reviewer.reassess(
+            answer.question, answer.text, answer.feedback, check, trigger, role=answer.role,
+        )
         return self.store.save_review(user_id, answer.id, outcome)
 
     async def review_latest(self, user_id: int) -> ReviewOutcome:

@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from analystmock.bot import answer_report
-from analystmock.models import TOPICS
+from analystmock.roles import ROLES, RoleId
 from analystmock.service import TrainingService, UserNotice
 from analystmock.vacancies import HeadHunter
 
@@ -11,7 +11,8 @@ from analystmock.vacancies import HeadHunter
 class TrainingAction(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    action: Literal["start", "start_vacancy", "answer", "next", "cancel", "review"]
+    action: Literal["select_role", "start", "start_vacancy", "answer", "next", "cancel", "review"]
+    role: RoleId | None = None
     topic: str = Field(default="", max_length=64)
     text: str = Field(default="", max_length=4000)
     vacancy_id: str = Field(default="", max_length=20)
@@ -24,7 +25,7 @@ class TrainingConflict(UserNotice):
     pass
 
 
-def training_state(service: TrainingService, user_id: int) -> dict:
+def training_state(service: TrainingService, user_id: int, role: RoleId) -> dict:
     store = service.store
     session = store.active(user_id)
     active = None
@@ -52,7 +53,7 @@ def training_state(service: TrainingService, user_id: int) -> dict:
             "can_review": answer.feedback.mode != "self_check" and review is None,
         }
 
-    modes = [*TOPICS, "Смешанная тренировка", "По вакансии"]
+    modes = [*ROLES[role].topics, "Смешанная тренировка", "По вакансии"]
     if service.available_topics is not None:
         modes = [mode for mode in modes if mode in service.available_topics]
     return {"active": active, "report": report, "modes": modes}
@@ -63,13 +64,22 @@ async def apply_training_action(
 ) -> None:
     store = service.store
 
+    if command.action == "select_role":
+        if command.role is None:
+            raise UserNotice("Выбери направление.")
+        service.select_role(user_id, command.role)
+        return
+
     if command.action in {"start", "start_vacancy"}:
         if store.active(user_id) is not None:
             raise TrainingConflict("У тебя уже есть активная тренировка.")
+        role = store.selected_role(user_id)
+        if command.role is not None and command.role != role:
+            raise TrainingConflict("Направление изменилось. Проверь обновлённый экран.")
         if command.action == "start_vacancy":
             if headhunter is None:
                 raise UserNotice("Подбор вакансий hh.ru пока недоступен.")
-            vacancy = await headhunter.vacancy(command.vacancy_id)
+            vacancy = await headhunter.vacancy(command.vacancy_id, role=role)
             if vacancy is None:
                 raise UserNotice("Вакансия закрыта или недоступна. Обнови подборку.")
             await service.start(user_id, "По вакансии", vacancy.training_text)

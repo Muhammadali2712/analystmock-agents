@@ -6,6 +6,8 @@ from typing import Literal
 
 import httpx
 
+from analystmock.roles import DEFAULT_ROLE, ROLES, RoleId
+
 MIN_ANSWERS = 3
 CONFIRMATION_SCORE = 8.0
 SEARCH_LOCATIONS = {
@@ -24,8 +26,33 @@ SKILL_PATTERNS = {
     "Excel": r"\bexcel\b",
     "BI": r"\btableau\b|\bpower\s*bi\b|\bdatalens\b|\bbi\b",
 }
+SKILL_PATTERNS_BY_ROLE = {
+    DEFAULT_ROLE: SKILL_PATTERNS,
+    "backend": {
+        "HTTP и API": r"\bhttps?\b|\brest(?:ful)?[\s-]*api\b",
+        "Базы данных": r"\bреляционн\w* баз\w* данных\b|\brelational databases?\b|\bрсубд\b",
+        "Тестирование": r"\b(?:unit|integration)[\s-]+test\w*|\b(?:модульн\w*|интеграционн\w*) тест\w*|\bавтотест\w*",
+        "SQL": r"\bsql\b",
+        "PostgreSQL": r"\bpostgres(?:ql)?\b",
+        "MySQL": r"\bmysql\b",
+        "MongoDB": r"\bmongodb\b",
+        "Redis": r"\bredis\b",
+        "Docker": r"\bdocker\b",
+        "Git": r"\bgit\b",
+        "Go": r"\b(?:golang|go)\b",
+        "Python": r"\bpython\b",
+        "Java": r"\bjava\b",
+        "JavaScript": r"\bjavascript\b",
+        "TypeScript": r"\btypescript\b",
+        "C#": r"\bc#(?!\w)|\bdotnet\b|\.net\b",
+        "PHP": r"\bphp\b",
+        "Kafka": r"\bkafka\b",
+    },
+}
 VACANCY_ID = re.compile(r"[0-9]{1,14}")
-SENIOR_TITLE = re.compile(r"\b(middle|senior|lead|руководитель|старший|ведущий|главный)\b", re.IGNORECASE)
+SENIOR_TITLE = re.compile(
+    r"\b(middle|senior|lead|мидл|сеньор|тимлид|руководитель|старший|ведущий|главный)\b", re.IGNORECASE,
+)
 DESCRIPTION_BLOCKS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "ul"})
 SECTION_PRIORITIES: dict[str, SkillPriority] = {
     "требования": "required",
@@ -81,12 +108,14 @@ class VacancyDescription(HTMLParser):
         return [line for line in normalized if line]
 
 
-def skill_names(text: str) -> tuple[str, ...]:
+def skill_names(text: str, patterns: dict[str, str] = SKILL_PATTERNS) -> tuple[str, ...]:
     normalized = text.casefold()
-    return tuple(skill for skill, pattern in SKILL_PATTERNS.items() if re.search(pattern, normalized))
+    return tuple(skill for skill, pattern in patterns.items() if re.search(pattern, normalized))
 
 
-def description_skill_priorities(lines: list[str]) -> dict[str, SkillPriority]:
+def description_skill_priorities(
+    lines: list[str], patterns: dict[str, str] = SKILL_PATTERNS,
+) -> dict[str, SkillPriority]:
     result: dict[str, SkillPriority] = {}
     section: SkillPriority = "unspecified"
     for line in lines:
@@ -96,7 +125,7 @@ def description_skill_priorities(lines: list[str]) -> dict[str, SkillPriority]:
             if heading.strip() in SECTION_PRIORITIES:
                 section = SECTION_PRIORITIES[heading.strip()]
                 text = details.strip()
-            skills = skill_names(text)
+            skills = skill_names(text, patterns)
             preferred = PREFERRED_SKILL.search(text)
             if preferred:
                 priority = "unspecified" if len(skills) > 1 and preferred.start() > 0 else "preferred"
@@ -209,7 +238,7 @@ class HeadHunter:
             raise VacancyUnavailable("hh.ru вернул неожиданный ответ. Попробуй позже.")
         return result
 
-    async def vacancy(self, vacancy_id: str) -> Vacancy | None:
+    async def vacancy(self, vacancy_id: str, *, role: RoleId = DEFAULT_ROLE) -> Vacancy | None:
         if not VACANCY_ID.fullmatch(vacancy_id):
             return None
         data = await self._get(f"/vacancies/{vacancy_id}", allow_missing=True)
@@ -221,9 +250,10 @@ class HeadHunter:
         lines = parser.lines()
         description = " ".join(lines)
         key_skills = [item["name"] for item in data.get("key_skills") or [] if item.get("name")]
-        skills_from_list = set(skill_names(" ".join(key_skills)))
-        priorities = description_skill_priorities(lines)
-        skills = tuple(skill for skill in SKILL_PATTERNS if skill in skills_from_list or skill in priorities)
+        patterns = SKILL_PATTERNS_BY_ROLE[role]
+        skills_from_list = set(skill_names(" ".join(key_skills), patterns))
+        priorities = description_skill_priorities(lines, patterns)
+        skills = tuple(skill for skill in patterns if skill in skills_from_list or skill in priorities)
         return Vacancy(
             vacancy_id, data["name"], (data.get("employer") or {}).get("name", "Компания не указана"),
             (data.get("area") or {}).get("name", ""), description, skills,
@@ -231,9 +261,10 @@ class HeadHunter:
             preferred_skills=tuple(skill for skill in skills if priorities.get(skill) == "preferred"),
         )
 
-    async def search(self, area: str | None, remote: bool) -> list[Vacancy]:
+    async def search(self, area: str | None, remote: bool, *, role: RoleId = DEFAULT_ROLE) -> list[Vacancy]:
+        config = ROLES[role]
         params = [
-            ("text", '"продуктовый аналитик" OR "product analyst" OR "аналитик продукта"'),
+            ("text", config.vacancy_query),
             ("search_field", "name"), ("experience", "noExperience"), ("experience", "between1And3"),
             ("period", "14"), ("order_by", "publication_time"), ("per_page", "12"),
         ]
@@ -245,8 +276,11 @@ class HeadHunter:
         ids = dict.fromkeys(
             str(item["id"]) for item in result.get("items", [])
             if item.get("id") and not item.get("archived") and not SENIOR_TITLE.search(item.get("name", ""))
+            and (config.title_pattern is None or config.title_pattern.search(item.get("name", "")))
         )
-        vacancies = await asyncio.gather(*(self.vacancy(vacancy_id) for vacancy_id in ids), return_exceptions=True)
+        vacancies = await asyncio.gather(
+            *(self.vacancy(vacancy_id, role=role) for vacancy_id in ids), return_exceptions=True,
+        )
         for vacancy in vacancies:
             if isinstance(vacancy, BaseException) and not isinstance(vacancy, VacancyUnavailable):
                 raise vacancy

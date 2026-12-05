@@ -104,3 +104,44 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vacancies[0].required_skills, ("SQL",))
         self.assertEqual(vacancies[0].preferred_skills, ("Python",))
         self.assertIn("Проводить A/B-тесты.", vacancies[0].description)
+
+    async def test_backend_search_keeps_only_relevant_titles_and_uses_backend_skills(self):
+        requests = []
+
+        def transport(request):
+            requests.append(request)
+            if request.url.path == "/vacancies":
+                return httpx.Response(200, json={"items": [
+                    {"id": "301", "name": "Junior Backend-разработчик"},
+                    {"id": "302", "name": "Senior Backend Developer"},
+                    {"id": "303", "name": "Product Analyst"},
+                ]})
+            return httpx.Response(200, json={
+                "name": "Junior Backend-разработчик",
+                "description": (
+                    "<h3>Требования:</h3><ul><li>Опыт работы с HTTP и REST API</li>"
+                    "<li>Знание Go</li></ul><h3>Будет плюсом</h3><p>Docker</p>"
+                ),
+                "key_skills": [{"name": "PostgreSQL"}],
+            })
+
+        api = HeadHunter("test-token", "AnalystMock/1.0 (test@example.com)")
+        await api.close()
+        api.client = httpx.AsyncClient(base_url="https://api.hh.ru", transport=httpx.MockTransport(transport))
+        try:
+            vacancies = await api.search(None, False, role="backend")
+        finally:
+            await api.close()
+        self.assertIn("backend", requests[0].url.params["text"])
+        self.assertEqual([request.url.path for request in requests], ["/vacancies", "/vacancies/301"])
+        self.assertEqual(vacancies[0].required_skills, ("HTTP и API", "Go"))
+        self.assertEqual(vacancies[0].preferred_skills, ("Docker",))
+        ranked = rank_vacancies(vacancies, [
+            {"topic": "HTTP и API", "count": 3, "average": 8},
+            {"topic": "SQL", "count": 5, "average": 10},
+        ])
+        matches = {match.name: match.state for match in ranked[0].matches}
+        self.assertEqual(matches["HTTP и API"], "confirmed")
+        self.assertEqual(matches["Go"], "unmeasured")
+        self.assertEqual(matches["PostgreSQL"], "unmeasured")
+        self.assertNotIn("SQL", matches)

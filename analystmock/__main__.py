@@ -73,6 +73,7 @@ async def run(settings) -> None:
         await bot.set_my_commands([
             BotCommand(command="start", description="Меню или продолжение тренировки"),
             BotCommand(command="progress", description="Мой прогресс"),
+            BotCommand(command="role", description="Выбрать направление"),
             BotCommand(command="history", description="История тренировок"),
             BotCommand(command="review", description="Последний разбор"),
             BotCommand(command="flag", description="Перепроверить последний ответ"),

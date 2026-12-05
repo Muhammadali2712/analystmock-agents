@@ -7,7 +7,7 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from pydantic import ValidationError
 
 from analystmock.ai import AIUnavailable
-from analystmock.models import TOPICS
+from analystmock.roles import ROLES
 from analystmock.service import TrainingService, UserNotice
 from analystmock.vacancies import SEARCH_LOCATIONS, SkillMatch, VacancyUnavailable, rank_vacancies
 from analystmock.web_training import TrainingAction, TrainingConflict, apply_training_action, training_state
@@ -21,7 +21,7 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
     app = web.Application(client_max_size=32 * 1024)
     store = service.store
     searches = {}
-    locks = {scope: asyncio.Lock() for scope in SEARCH_LOCATIONS}
+    locks = {(role, scope): asyncio.Lock() for role in ROLES for scope in SEARCH_LOCATIONS}
 
     def authorized_user(raw):
         try:
@@ -58,10 +58,11 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
         return web.FileResponse(ASSETS / file_name, headers=headers)
 
     def profile(user):
+        role = store.selected_role(user.id)
         stats = store.statistics(user.id)
         by_topic = {row["topic"]: row for row in stats["topics"]}
         topics = []
-        for name in TOPICS:
+        for name in ROLES[role].topics:
             row = by_topic.get(name, {})
             match = SkillMatch(name, "unspecified", row.get("count", 0), row.get("average"))
             topics.append({
@@ -78,6 +79,8 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
             "bot": bot_username,
             "telegram_id": str(user.id),
             "provider": settings.provider,
+            "role": role,
+            "roles": [{"id": option, "label": ROLES[option].label} for option in service.available_roles],
             "completed": stats["completed"],
             "answers": stats["answers"],
             "average": total_score / verified if verified else None,
@@ -88,7 +91,7 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
             "topics": topics,
             "history": store.history(user.id),
             "vacancies_enabled": headhunter is not None,
-            "training": training_state(service, user.id),
+            "training": training_state(service, user.id, role),
         }
 
     async def overview(request):
@@ -125,18 +128,27 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
         scope = request.query.get("scope", "all")
         if scope not in SEARCH_LOCATIONS:
             raise web.HTTPBadRequest()
+        role = store.selected_role(user.id)
+        expected_role = request.query.get("role", role)
+        if expected_role not in ROLES:
+            raise web.HTTPBadRequest()
+        if expected_role != role:
+            return json_response({"profile": profile(user), "error": "Направление изменилось."}, status=409)
         if headhunter is None:
             return json_response({"error": "Подбор вакансий hh.ru ещё не подключён."}, status=503)
 
-        async with locks[scope]:
-            expires, jobs = searches.get(scope, (0, []))
+        key = (role, scope)
+        async with locks[key]:
+            expires, jobs = searches.get(key, (0, []))
             if expires <= monotonic():
                 try:
-                    jobs = await headhunter.search(*SEARCH_LOCATIONS[scope])
+                    jobs = await headhunter.search(*SEARCH_LOCATIONS[scope], role=role)
                 except VacancyUnavailable:
                     return json_response({"error": "hh.ru временно недоступен. Попробуй ещё раз."}, status=503)
-                searches[scope] = (monotonic() + SEARCH_CACHE_TTL, jobs)
+                searches[key] = (monotonic() + SEARCH_CACHE_TTL, jobs)
 
+        if store.selected_role(user.id) != role:
+            return json_response({"profile": profile(user), "error": "Направление изменилось."}, status=409)
         topics = store.statistics(user.id)["topics"]
         return json_response({"items": [{
             "id": item.vacancy.id,

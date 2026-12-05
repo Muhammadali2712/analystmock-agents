@@ -21,6 +21,7 @@ const topics = [
 ];
 const demoProfile = {
   name: "Анна", bot: "AnalystMockBot", completed: 3, answers: 9, average: 8,
+  role: "product_analyst", roles: [{ id: "product_analyst", label: "Product Analyst" }],
   topics, vacancies_enabled: true, focus: "Статистика", uncertain: 0, flagged: 0,
   training: {
     active: null, report: null, modes: [...topics.map((topic) => topic.name), MIXED_TRAINING, VACANCY_TRAINING],
@@ -58,6 +59,18 @@ function notice(title, detail) {
 }
 
 function renderProfile() {
+  const directions = profile.roles;
+  const selector = $("direction");
+  selector.replaceChildren(...directions.map(({ id, label }) => {
+    const option = element("option", "", label);
+    option.value = id;
+    return option;
+  }));
+  selector.value = profile.role;
+  selector.disabled = trainingBusy || Boolean(profile.training.active);
+  $("direction-control").hidden = directions.length < 2;
+  $("single-direction").hidden = directions.length > 1;
+  $("single-direction").textContent = directions.find(({ id }) => id === profile.role)?.label || "";
   $("greeting").textContent = profile.name ? `Привет, ${profile.name}!` : "Твой прогресс";
   $("avatar").textContent = Array.from(profile.name.trim())[0]?.toLocaleUpperCase("ru") || "AM";
   $("completed").textContent = number.format(profile.completed);
@@ -140,6 +153,32 @@ async function api(path, { signal, command } = {}) {
   return response.json();
 }
 
+async function changeDirection() {
+  const selector = $("direction");
+  const role = selector.value;
+  if (trainingBusy || role === profile.role || profile.training.active) {
+    selector.value = profile.role;
+    return;
+  }
+  const status = $("direction-status");
+  status.hidden = false;
+  status.classList.remove("training-error");
+  status.textContent = "Сохраняю направление…";
+  const command = { action: "select_role", role };
+  setTrainingBusy(true);
+  try {
+    updateTraining((await api("training", { command })).profile, command);
+    status.hidden = true;
+  } catch (error) {
+    if (error.profile) updateTraining(error.profile, command);
+    selector.value = profile.role;
+    status.textContent = error.message;
+    status.classList.add("training-error");
+  } finally {
+    setTrainingBusy(false);
+  }
+}
+
 function jobCard(job) {
   const card = element("article", "card job");
   card.append(element("h3", "", job.title), element("p", "meta", [job.employer, job.city].filter(Boolean).join(" · ")));
@@ -197,15 +236,20 @@ async function loadJobs(scope) {
   jobs.replaceChildren(notice("Ищем вакансии", "Сверяем требования с твоими результатами…"));
   try {
     const locationName = { moscow: "Москва", remote: "Удалённо" }[scope];
+    const filters = new URLSearchParams({ scope, role: profile.role });
     const items = demo
       ? demoJobs.filter((job) => !locationName || job.city === locationName)
-      : (await api(`vacancies?scope=${encodeURIComponent(scope)}`, { signal: controller.signal })).items;
+      : (await api(`vacancies?${filters}`, { signal: controller.signal })).items;
     if (controller.signal.aborted) return;
     jobs.replaceChildren(...(items.length
       ? items.map(jobCard)
       : [notice("Свежих вакансий нет", "Попробуй поискать с другим фильтром.")]));
   } catch (error) {
     if (controller.signal.aborted) return;
+    if (error.profile && error.profile.role !== profile.role) {
+      updateTraining(error.profile, { action: "refresh" });
+      return;
+    }
     const card = notice("Не получилось загрузить вакансии", error.message);
     const retry = element("button", "button primary", "Повторить");
     retry.addEventListener("click", () => loadJobs(currentScope));
@@ -273,6 +317,7 @@ async function start() {
 }
 
 $("retry").addEventListener("click", start);
+$("direction").addEventListener("change", changeDirection);
 $("training").addEventListener("click", beginQuickTraining);
 $("last-review").addEventListener("click", () => viewTraining("report"));
 theme();

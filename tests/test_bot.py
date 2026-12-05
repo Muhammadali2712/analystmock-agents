@@ -16,6 +16,7 @@ from analystmock.bot import AccessMiddleware, create_router, split_text
 from analystmock.config import Settings
 from analystmock.db import Store
 from analystmock.models import Assessment, Feedback, IndependentReview, Question, Quiz
+from analystmock.roles import DEFAULT_ROLE
 from analystmock.service import TrainingService, UserNotice
 from analystmock.sql_bank import SQL_QUESTIONS
 from analystmock.vacancies import Vacancy
@@ -42,7 +43,9 @@ def sample_feedback(score=5, uncertain=False):
 
 class FakeTrainer:
     def __init__(self):
-        self.generate = AsyncMock(side_effect=lambda topic, vacancy, recent: sample_quiz(topic if topic == "SQL" else "Статистика"))
+        self.generate = AsyncMock(
+            side_effect=lambda topic, vacancy, recent, **kwargs: sample_quiz(topic if topic == "SQL" else "Статистика")
+        )
         self.grade = AsyncMock(return_value=sample_feedback())
 
 
@@ -81,6 +84,33 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.assertEqual(self.store.active(11).position, 1)
         self.assertFalse(self.store.active(11).awaiting_next)
+
+    async def test_database_from_previous_release_keeps_analyst_history(self):
+        session = self.store.create(11, "SQL", sample_quiz())
+        self.store.save_answer(session, 1, "Ответ на SQL", sample_feedback())
+        with self.store.connection:
+            self.store.connection.execute("DROP INDEX sessions_by_role")
+            self.store.connection.execute("ALTER TABLE sessions DROP COLUMN role")
+            self.store.connection.execute("DROP TABLE user_roles")
+        self.store.close()
+        self.store = Store(self.path)
+        service = TrainingService(self.store, self.trainer)
+        self.assertEqual(self.store.active(11).role, DEFAULT_ROLE)
+        self.assertTrue(self.store.active(11).awaiting_next)
+        self.assertEqual(self.store.history(11)[0]["average"], 8)
+        with self.assertRaises(UserNotice):
+            service.select_role(11, "backend")
+        self.store.cancel(11)
+        service.select_role(11, "backend")
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.selected_role(11), "backend")
+        self.assertEqual(self.store.statistics(11)["answers"], 0)
+        self.assertEqual(self.store.recent_questions(11), [])
+        self.assertIsNone(self.store.latest_answer(11))
+        TrainingService(self.store, self.trainer).select_role(11, DEFAULT_ROLE)
+        self.assertEqual(self.store.history(11)[0]["id"], session.id)
+        self.assertEqual(self.store.statistics(11)["answers"], 1)
 
     async def test_two_users_cannot_see_or_cancel_each_others_sessions(self):
         await self.service.start(11, "SQL")
@@ -302,7 +332,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
     async def test_vacancy_callback_starts_existing_training(self):
         await self.message("Подобрать вакансии")
         await self.message("Вакансии в Москве")
-        self.headhunter.search.assert_awaited_once_with("1", False)
+        self.headhunter.search.assert_awaited_once_with("1", False, role=DEFAULT_ROLE)
         cards = [call.args[1] for call in self.bot.session.make_request.await_args_list
                  if isinstance(call.args[1], SendMessage) and call.args[1].text.startswith(self.vacancy.title)]
         action = cards[0].reply_markup.inline_keyboard[0][1]
@@ -312,9 +342,29 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             message=Message(message_id=80, date=datetime.now(timezone.utc), chat=Chat(id=11, type="private")),
         )
         await self.dispatcher.feed_update(self.bot, Update(update_id=81, callback_query=callback))
-        self.headhunter.vacancy.assert_awaited_once_with("101")
+        self.headhunter.vacancy.assert_awaited_once_with("101", role=DEFAULT_ROLE)
         self.assertEqual(self.store.active(11).label, "По вакансии")
         self.assertIn(self.vacancy.title, self.trainer.generate.await_args.args[1])
+
+    async def test_selects_backend_from_chat_and_uses_its_topics_and_job_search(self):
+        await self.message("Направление")
+        request = self.bot.session.make_request.await_args.args[1]
+        action = request.reply_markup.inline_keyboard[1][0]
+        callback = CallbackQuery(
+            id="switch-direction", from_user=User(id=11, is_bot=False, first_name="Tester"),
+            chat_instance="private", data=action.callback_data,
+            message=Message(message_id=80, date=datetime.now(timezone.utc), chat=Chat(id=11, type="private")),
+        )
+        await self.dispatcher.feed_update(self.bot, Update(update_id=81, callback_query=callback))
+        self.assertEqual(self.store.selected_role(11), "backend")
+        self.assertEqual(self.store.selected_role(22), DEFAULT_ROLE)
+        await self.message("По теме")
+        request = self.bot.session.make_request.await_args.args[1]
+        topics = [button.text for row in request.reply_markup.keyboard for button in row]
+        self.assertIn("HTTP и API", topics)
+        self.assertNotIn("A/B-тесты", topics)
+        await self.message("Удалённые вакансии")
+        self.headhunter.search.assert_awaited_once_with(None, True, role="backend")
 
     async def test_flag_shows_original_and_corrected_score(self):
         quiz = Quiz(questions=[SQL_QUESTIONS[4], SQL_QUESTIONS[0], SQL_QUESTIONS[1]])
@@ -382,6 +432,20 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(answer, params["input"][0]["content"])
             self.assertEqual(params["text_format"], Assessment)
             self.assertEqual(result.score, 8)
+        finally:
+            await trainer.close()
+
+    async def test_backend_generation_uses_its_own_topics(self):
+        trainer = OpenAITrainer("local-test-key", "test-model")
+        output = SimpleNamespace(status="completed", output_parsed=sample_quiz("HTTP и API"))
+        trainer.client.responses.parse = AsyncMock(return_value=output)
+        try:
+            await trainer.generate("HTTP и API", "", [], role="backend")
+            instructions = trainer.client.responses.parse.await_args.kwargs["instructions"]
+            self.assertIn("Junior Backend-разработчик", instructions)
+            self.assertIn("Базы данных", instructions)
+            self.assertNotIn("Product Analyst", instructions)
+            self.assertNotIn("A/B-тесты", instructions)
         finally:
             await trainer.close()
 

@@ -53,7 +53,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.store.create(11, "SQL", self.quiz)
         feedback, _ = await self.service.answer(11, 1, DISTINCT_ON)
         self.assertEqual(feedback.score, 10)
-        self.trainer.review.assert_awaited_once_with(LAST_ORDER, DISTINCT_ON)
+        self.trainer.review.assert_awaited_once_with(LAST_ORDER, DISTINCT_ON, role="product_analyst")
         self.assertEqual((await self.service.review_latest(11)).trigger, "automatic")
         self.trainer.review.assert_awaited_once()
         self.store.close()

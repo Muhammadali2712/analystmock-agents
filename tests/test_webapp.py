@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from analystmock.db import Store
 from analystmock.models import Feedback, IndependentReview, Question, Quiz
+from analystmock.roles import DEFAULT_ROLE
 from analystmock.service import TrainingService
 from analystmock.vacancies import Vacancy
 from analystmock.webapp import create_web_app
@@ -45,6 +46,7 @@ class MiniAppTests(IsolatedAsyncioTestCase):
         self.store.active.return_value = None
         self.store.latest_answer.return_value = None
         self.store.history.side_effect = lambda user_id: [{"id": user_id}]
+        self.store.selected_role.return_value = DEFAULT_ROLE
         service = TrainingService(self.store, None)
         self.client = TestClient(TestServer(create_web_app(self.settings, service, None, "AnalystMockBot")))
         await self.client.start_server()
@@ -104,7 +106,9 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.service = TrainingService(self.store, self.trainer)
         vacancy = Vacancy("12345", "Продуктовый аналитик", "Команда", "Москва",
                           "Готовить отчёты по продукту и анализировать данные пользователей.", ("SQL",))
-        self.headhunter = SimpleNamespace(vacancy=AsyncMock(return_value=vacancy))
+        self.headhunter = SimpleNamespace(
+            vacancy=AsyncMock(return_value=vacancy), search=AsyncMock(return_value=[vacancy]),
+        )
         settings = SimpleNamespace(
             telegram_token=TOKEN, public_access=False, allowed_user_ids={11, 22}, provider="openai",
         )
@@ -188,4 +192,66 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
             active = profile["training"]["active"]
             self.assertEqual(active["label"], command.get("topic", "По вакансии"))
             await self.act("cancel", session_id=active["id"], position=0)
-        self.headhunter.vacancy.assert_awaited_once_with("12345")
+        self.headhunter.vacancy.assert_awaited_once_with("12345", role=DEFAULT_ROLE)
+
+    async def test_backend_training_tracks_progress_under_selected_role(self):
+        session = await self.service.start(11, "Статистика")
+        await self.service.answer(11, 1, "Медиана устойчива.")
+        active = await self.act("select_role", role="backend", expected_status=422)
+        self.assertEqual(active["role"], DEFAULT_ROLE)
+        await self.act("cancel", session_id=session.id, position=0)
+
+        profile = await self.act("select_role", role="backend")
+        self.assertEqual(profile["role"], "backend")
+        self.assertEqual(profile["history"], [])
+        self.assertIsNone(profile["training"]["report"])
+        self.assertIn("HTTP и API", profile["training"]["modes"])
+        self.assertNotIn("Статистика", profile["training"]["modes"])
+        await self.act("start", topic="Статистика", expected_status=422)
+        await self.act("start", topic="Смешанная тренировка", expected_status=503)
+        self.assertIsNone(self.store.active(11))
+
+        self.trainer.generate.return_value = Quiz(questions=[Question(
+            topic="HTTP и API",
+            prompt=f"Вопрос {index + 1}. Когда сервер возвращает HTTP 404?",
+            reference_answer="Ресурс с таким идентификатором отсутствует.",
+            criteria=["Объяснить отсутствие ресурса", "Отличить от ошибки сервера"],
+        ) for index in range(3)])
+        profile = await self.act("start", topic="HTTP и API", role="backend")
+        session_id = profile["training"]["active"]["id"]
+        self.assertEqual(self.trainer.generate.await_args.kwargs["role"], "backend")
+        for position in range(3):
+            profile = await self.act("answer", session_id=session_id, position=position, text="Ресурс не найден.")
+            if position < 2:
+                await self.act("next", session_id=session_id, position=position)
+
+        self.assertEqual(self.trainer.grade.await_args.kwargs["role"], "backend")
+        self.assertEqual(profile["completed"], 1)
+        self.assertEqual(profile["history"][0]["id"], session_id)
+        self.assertEqual(profile["topics"][0]["state"], "confirmed")
+        report_id = profile["training"]["report"]["id"]
+        await self.act("review", answer_id=report_id)
+        self.assertEqual(self.trainer.review.await_args.kwargs["role"], "backend")
+        profile = await self.act("select_role", role=DEFAULT_ROLE)
+        self.assertEqual(profile["answers"], 1)
+        self.assertEqual(profile["history"][0]["id"], session.id)
+        self.assertEqual(profile["training"]["report"]["topic"], "Статистика")
+
+    async def test_vacancy_search_is_cached_by_role_and_rejects_stale_card(self):
+        backend = Vacancy("56789", "Junior Backend-разработчик", "Команда", "Москва",
+                          "Создавать HTTP API, работать с данными и писать тесты.", ("HTTP и API",))
+        self.headhunter.search.side_effect = [[self.headhunter.vacancy.return_value], [backend]]
+
+        async def vacancy_ids(role, expected_status=200):
+            response = await self.client.post(f"/api/vacancies?scope=all&role={role}", data=signed_data())
+            self.assertEqual(response.status, expected_status)
+            return [item["id"] for item in (await response.json()).get("items", [])]
+
+        self.assertEqual(await vacancy_ids(DEFAULT_ROLE), ["12345"])
+        await self.act("select_role", role="backend")
+        self.assertEqual(await vacancy_ids("backend"), ["56789"])
+        self.assertEqual(await vacancy_ids("backend"), ["56789"])
+        self.assertEqual(await vacancy_ids(DEFAULT_ROLE, 409), [])
+        await self.act("start_vacancy", vacancy_id="12345", role=DEFAULT_ROLE, expected_status=409)
+        self.headhunter.vacancy.assert_not_awaited()
+        self.assertEqual(self.headhunter.search.await_count, 2)

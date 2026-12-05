@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from analystmock.models import Feedback, Question, Quiz, ReviewOutcome
+from analystmock.roles import DEFAULT_ROLE, RoleId
 
 
 @dataclass
@@ -15,6 +16,7 @@ class Session:
     position: int
     awaiting_next: bool
     status: str
+    role: RoleId = DEFAULT_ROLE
 
     @property
     def question(self):
@@ -28,6 +30,7 @@ class Answer:
     text: str
     feedback: Feedback
     flagged: bool
+    role: RoleId = DEFAULT_ROLE
 
 
 class Store:
@@ -37,7 +40,7 @@ class Store:
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
-        self.connection.executescript("""
+        self.connection.executescript(f"""
             CREATE TABLE IF NOT EXISTS dialogs (
                 user_id INTEGER PRIMARY KEY,
                 awaiting_vacancy INTEGER NOT NULL DEFAULT 0
@@ -50,7 +53,8 @@ class Store:
                 position INTEGER NOT NULL DEFAULT 0,
                 awaiting_next INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'active',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                role TEXT NOT NULL DEFAULT '{DEFAULT_ROLE}'
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_session
                 ON sessions(user_id) WHERE status = 'active';
@@ -81,7 +85,21 @@ class Store:
                 count INTEGER NOT NULL,
                 PRIMARY KEY(user_id, day)
             );
+            CREATE TABLE IF NOT EXISTS user_roles (
+                user_id INTEGER PRIMARY KEY,
+                role TEXT NOT NULL
+            );
         """)
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            columns = self.connection.execute("PRAGMA table_info(sessions)").fetchall()
+            if not any(column["name"] == "role" for column in columns):
+                self.connection.execute(
+                    f"ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT '{DEFAULT_ROLE}'"
+                )
+            self.connection.execute(
+                "CREATE INDEX IF NOT EXISTS sessions_by_role ON sessions(user_id, role, id)"
+            )
 
     def close(self) -> None:
         self.connection.close()
@@ -111,13 +129,26 @@ class Store:
                 (user_id, int(value)),
             )
 
+    def selected_role(self, user_id: int) -> RoleId:
+        row = self.connection.execute("SELECT role FROM user_roles WHERE user_id = ?", (user_id,)).fetchone()
+        return row["role"] if row else DEFAULT_ROLE
+
+    def set_role(self, user_id: int, role: RoleId) -> None:
+        with self.connection:
+            self.connection.execute(
+                """INSERT INTO user_roles(user_id, role) VALUES (?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET role = excluded.role""",
+                (user_id, role),
+            )
+            self.connection.execute("DELETE FROM dialogs WHERE user_id = ?", (user_id,))
+
     def _session(self, row) -> Session | None:
         if row is None:
             return None
         return Session(
             id=row["id"], user_id=row["user_id"], label=row["label"],
             quiz=Quiz.model_validate_json(row["quiz"]), position=row["position"],
-            awaiting_next=bool(row["awaiting_next"]), status=row["status"],
+            awaiting_next=bool(row["awaiting_next"]), status=row["status"], role=row["role"],
         )
 
     def active(self, user_id: int) -> Session | None:
@@ -125,14 +156,15 @@ class Store:
             "SELECT * FROM sessions WHERE user_id = ? AND status = 'active'", (user_id,)
         ).fetchone())
 
-    def create(self, user_id: int, label: str, quiz: Quiz) -> Session:
+    def create(self, user_id: int, label: str, quiz: Quiz, *, role: RoleId | None = None) -> Session:
+        role = role if role is not None else self.selected_role(user_id)
         with self.connection:
             cursor = self.connection.execute(
-                "INSERT INTO sessions(user_id, label, quiz) VALUES (?, ?, ?)",
-                (user_id, label, quiz.model_dump_json()),
+                "INSERT INTO sessions(user_id, label, quiz, role) VALUES (?, ?, ?, ?)",
+                (user_id, label, quiz.model_dump_json(), role),
             )
             self.connection.execute("DELETE FROM dialogs WHERE user_id = ?", (user_id,))
-        return Session(cursor.lastrowid, user_id, label, quiz, 0, False, "active")
+        return Session(cursor.lastrowid, user_id, label, quiz, 0, False, "active", role)
 
     def cancel(self, user_id: int) -> None:
         with self.connection:
@@ -172,22 +204,21 @@ class Store:
         return self.active(user_id)
 
     def latest_feedback(self, user_id: int) -> Feedback | None:
-        row = self.connection.execute(
-            "SELECT feedback FROM answers WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)
-        ).fetchone()
-        return Feedback.model_validate_json(row[0]) if row else None
+        answer = self.latest_answer(user_id)
+        return answer.feedback if answer else None
 
     def latest_answer(self, user_id: int) -> Answer | None:
         row = self.connection.execute(
-            """SELECT a.id, a.position, a.answer, a.feedback, a.flagged, s.quiz
+            """SELECT a.id, a.position, a.answer, a.feedback, a.flagged, s.quiz, s.role
                FROM answers a JOIN sessions s ON a.session_id = s.id
-               WHERE a.user_id = ? ORDER BY a.id DESC LIMIT 1""", (user_id,),
+               WHERE a.user_id = ? AND s.role = ? ORDER BY a.id DESC LIMIT 1""",
+            (user_id, self.selected_role(user_id)),
         ).fetchone()
         if row is None:
             return None
         return Answer(
             row["id"], Quiz.model_validate_json(row["quiz"]).questions[row["position"]],
-            row["answer"], Feedback.model_validate_json(row["feedback"]), bool(row["flagged"]),
+            row["answer"], Feedback.model_validate_json(row["feedback"]), bool(row["flagged"]), row["role"],
         )
 
     def flag_answer(self, user_id: int, answer_id: int) -> None:
@@ -202,8 +233,9 @@ class Store:
         with self.connection:
             cursor = self.connection.execute(
                 """UPDATE answers SET flagged = 1 WHERE id =
-                   (SELECT id FROM answers WHERE user_id = ? ORDER BY id DESC LIMIT 1)""",
-                (user_id,),
+                   (SELECT a.id FROM answers a JOIN sessions s ON a.session_id = s.id
+                    WHERE a.user_id = ? AND s.role = ? ORDER BY a.id DESC LIMIT 1)""",
+                (user_id, self.selected_role(user_id)),
             )
         return cursor.rowcount == 1
 
@@ -238,7 +270,8 @@ class Store:
 
     def recent_questions(self, user_id: int) -> list[str]:
         rows = self.connection.execute(
-            "SELECT quiz FROM sessions WHERE user_id = ? ORDER BY id DESC LIMIT 3", (user_id,)
+            "SELECT quiz FROM sessions WHERE user_id = ? AND role = ? ORDER BY id DESC LIMIT 3",
+            (user_id, self.selected_role(user_id)),
         ).fetchall()
         return [question.prompt for row in rows for question in Quiz.model_validate_json(row[0]).questions]
 
@@ -247,28 +280,32 @@ class Store:
             """SELECT s.id, s.label, s.status, s.created_at, COUNT(a.id) AS answered,
                       AVG(CASE WHEN a.uncertain = 0 AND a.flagged = 0 THEN a.score END) AS average
                FROM sessions s LEFT JOIN answers a ON a.session_id = s.id
-               WHERE s.user_id = ? GROUP BY s.id ORDER BY s.id DESC LIMIT 5""",
-            (user_id,),
+               WHERE s.user_id = ? AND s.role = ? GROUP BY s.id ORDER BY s.id DESC LIMIT 5""",
+            (user_id, self.selected_role(user_id)),
         ).fetchall()
         return [dict(row) for row in rows]
 
     def statistics(self, user_id: int) -> dict:
+        scope = (user_id, self.selected_role(user_id))
         counts = self.connection.execute(
-            """SELECT COUNT(*) AS answers, COALESCE(SUM(uncertain), 0) AS uncertain,
-                      COALESCE(SUM(flagged), 0) AS flagged
-               FROM answers WHERE user_id = ?""", (user_id,)
+            """SELECT COUNT(*) AS answers, COALESCE(SUM(a.uncertain), 0) AS uncertain,
+                      COALESCE(SUM(a.flagged), 0) AS flagged
+               FROM answers a JOIN sessions s ON a.session_id = s.id
+               WHERE a.user_id = ? AND s.role = ?""", scope,
         ).fetchone()
         completed = self.connection.execute(
-            "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND status = 'completed'", (user_id,)
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND role = ? AND status = 'completed'", scope,
         ).fetchone()[0]
         topics = self.connection.execute(
-            """SELECT topic, COUNT(*) AS count, AVG(score) AS average FROM answers
-               WHERE user_id = ? AND uncertain = 0 AND flagged = 0
-               GROUP BY topic ORDER BY average ASC""", (user_id,)
+            """SELECT a.topic, COUNT(*) AS count, AVG(a.score) AS average
+               FROM answers a JOIN sessions s ON a.session_id = s.id
+               WHERE a.user_id = ? AND s.role = ? AND a.uncertain = 0 AND a.flagged = 0
+               GROUP BY a.topic ORDER BY average ASC""", scope,
         ).fetchall()
         scores = self.connection.execute(
-            """SELECT score FROM answers WHERE user_id = ? AND uncertain = 0 AND flagged = 0
-               ORDER BY id DESC LIMIT 10""", (user_id,)
+            """SELECT a.score FROM answers a JOIN sessions s ON a.session_id = s.id
+               WHERE a.user_id = ? AND s.role = ? AND a.uncertain = 0 AND a.flagged = 0
+               ORDER BY a.id DESC LIMIT 10""", scope,
         ).fetchall()
         return {**dict(counts), "completed": completed,
                 "topics": [dict(row) for row in topics], "scores": [row[0] for row in scores]}

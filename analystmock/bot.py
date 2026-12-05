@@ -8,7 +8,8 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from analystmock.ai import AIUnavailable
 from analystmock.db import Answer, Store
-from analystmock.models import TOPICS, Feedback, ReviewOutcome
+from analystmock.models import Feedback, ReviewOutcome
+from analystmock.roles import DEFAULT_ROLE, ROLES
 from analystmock.service import TrainingService, UserNotice
 from analystmock.vacancies import (
     MIN_ANSWERS,
@@ -33,11 +34,10 @@ MAIN = keyboard([
     ["Быстрая тренировка", "По теме"],
     ["По вакансии", "Мой прогресс"],
     ["История", "Последний разбор"],
-    ["Подобрать вакансии"],
+    ["Подобрать вакансии", "Направление"],
 ])
 SQL_MAIN = keyboard([["SQL", "Мой прогресс"], ["История", "Последний разбор"]])
 SQL_NEXT_MENU = keyboard([["Следующий вопрос"], ["Последний разбор"], ["Завершить тренировку"]])
-TOPIC_MENU = keyboard([["SQL", "Статистика"], ["A/B-тесты", "Продуктовые метрики"], ["Назад"]])
 ANSWER_MENU = keyboard([["Мой прогресс", "История"], ["Завершить тренировку"]])
 NEXT_MENU = keyboard([["Следующий вопрос"], ["Ошибка в разборе", "Последний разбор"], ["Завершить тренировку"]])
 VACANCY_FILTERS = {
@@ -48,7 +48,8 @@ VACANCY_FILTERS = {
 VACANCY_MENU = keyboard([list(VACANCY_FILTERS)[:2], ["Вакансии в любом городе"], ["Назад"]])
 
 HELP = (
-    "AnalystMock помогает готовиться к собеседованиям на Product Analyst.\n\n"
+    "AnalystMock помогает готовиться к собеседованиям.\n\n"
+    "Выбери направление кнопкой «Направление» или командой /role. "
     "Выбери тему, смешанную тренировку или пришли текст вакансии. "
     "В каждой тренировке 3 вопроса. Отвечай одним текстовым сообщением.\n\n"
     "Оценка: правильность 0-5, полнота 0-3, понятность 0-2. "
@@ -206,8 +207,9 @@ async def show_question(message: Message, session) -> None:
 
 async def show_progress(message: Message, service: TrainingService, user_id: int) -> None:
     stats = service.store.statistics(user_id)
+    role = ROLES[service.store.selected_role(user_id)]
     lines = [
-        "Твой прогресс",
+        f"Твой прогресс · {role.label}",
         f"Завершено тренировок: {stats['completed']}",
         f"Разобрано ответов: {stats['answers']}",
         f"Ответов без автоматической оценки: {stats['uncertain']}",
@@ -262,12 +264,15 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
     router.message.outer_middleware(access)
     router.callback_query.outer_middleware(access)
 
-    async def start_vacancy(message: Message, user_id: int, vacancy_id: str):
+    async def start_vacancy(message: Message, user_id: int, vacancy_id: str, expected_role: str = DEFAULT_ROLE):
         if service.store.active(user_id):
             raise UserNotice("Заверши текущую тренировку перед запуском новой.")
         if headhunter is None:
             raise UserNotice("Для подбора вакансий подключи API hh.ru.")
-        vacancy = await headhunter.vacancy(vacancy_id)
+        role = service.store.selected_role(user_id)
+        if expected_role != role:
+            raise UserNotice("Направление изменилось. Обнови подборку вакансий.")
+        vacancy = await headhunter.vacancy(vacancy_id, role=role)
         if vacancy is None:
             raise UserNotice("Вакансия закрыта или недоступна. Попробуй обновить подборку.")
         await message.answer("Готовлю вопросы по вакансии…")
@@ -277,7 +282,17 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
 
     @router.callback_query(F.data.startswith("practice:"))
     async def practice_vacancy(callback: CallbackQuery):
-        await start_vacancy(callback.message, callback.from_user.id, callback.data.split(":", 1)[1])
+        role, separator, vacancy_id = callback.data.removeprefix("practice:").partition(":")
+        if not separator:
+            vacancy_id, role = role, DEFAULT_ROLE
+        await start_vacancy(callback.message, callback.from_user.id, vacancy_id, role)
+
+    @router.callback_query(F.data.startswith("role:"))
+    async def choose_role(callback: CallbackQuery):
+        user_id = callback.from_user.id
+        role = callback.data.removeprefix("role:")
+        service.select_role(user_id, role)
+        await send(callback.message, f"Направление · {ROLES[role].label}", current_menu(service, user_id))
 
     @router.message()
     async def handle(message: Message):
@@ -286,6 +301,8 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
         parts = text.split(maxsplit=1)
         command = parts[0].split("@")[0] if parts else ""
         store = service.store
+        role = store.selected_role(user_id)
+        config = ROLES[role]
 
         if command == "/start" and len(parts) == 2:
             payload = parts[1]
@@ -312,7 +329,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                     "покажу критерии и пример решения. Выбери SQL, чтобы начать. Правила: /help."
                     if service.available_topics == frozenset({"SQL"})
                     else "Привет! Я AnalystMock. Помогу потренироваться перед собеседованием "
-                         "на Product Analyst: задам 3 вопроса и разберу твои ответы.\n\n"
+                         f"по направлению «{config.label}». Задам 3 вопроса и разберу твои ответы.\n\n"
                          "Выбери, с чего начнём. Правила и информация об обработке ответов: /help."
                 )
                 await send(message, intro, current_menu(service, user_id))
@@ -337,6 +354,18 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
             await send(message, "Тренировка остановлена. Ответы сохранены.", current_menu(service, user_id))
             return
 
+        if command == "/role" or text == "Направление":
+            if store.active(user_id):
+                raise UserNotice("Заверши текущую тренировку, чтобы сменить направление.")
+            if len(service.available_roles) == 1:
+                await send(message, f"Направление · {config.label}", current_menu(service, user_id))
+                return
+            actions = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text=ROLES[option].label, callback_data=f"role:{option}"),
+            ] for option in service.available_roles])
+            await send(message, f"Сейчас выбрано «{config.label}». Выбери направление.", actions)
+            return
+
         if command == "/progress" or text == "Мой прогресс":
             await show_progress(message, service, user_id)
             return
@@ -352,12 +381,12 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                 return
             area, remote = VACANCY_FILTERS[text]
             async with ChatActionSender(bot=message.bot, chat_id=message.chat.id, action=ChatAction.TYPING):
-                vacancies = await headhunter.search(area, remote)
+                vacancies = await headhunter.search(area, remote, role=role)
             recommendations = rank_vacancies(vacancies, store.statistics(user_id)["topics"])[:5]
             if not recommendations:
                 await send(message, "По этим фильтрам свежих вакансий пока нет.", VACANCY_MENU)
                 return
-            intro = "Свежие вакансии продуктового аналитика"
+            intro = f"Свежие вакансии · {config.label}"
             if not any(match.state != "unmeasured" for item in recommendations for match in item.matches):
                 intro += "\nПока мало данных для сравнения, поэтому показываю по свежести."
             await send(message, intro, VACANCY_MENU)
@@ -365,7 +394,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                 vacancy = recommendation.vacancy
                 actions = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="На hh.ru", url=vacancy.url),
-                    InlineKeyboardButton(text="Потренироваться", callback_data=f"practice:{vacancy.id}"),
+                    InlineKeyboardButton(text="Потренироваться", callback_data=f"practice:{role}:{vacancy.id}"),
                 ]])
                 await send(message, vacancy_text(recommendation), actions)
             return
@@ -425,7 +454,9 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
 
         if text == "По теме":
             store.set_vacancy_mode(user_id, False)
-            menu = keyboard([["SQL"], ["Назад"]]) if service.available_topics == frozenset({"SQL"}) else TOPIC_MENU
+            topics = [topic for topic in config.topics
+                      if service.available_topics is None or topic in service.available_topics]
+            menu = keyboard([topics[index:index + 2] for index in range(0, len(topics), 2)] + [["Назад"]])
             await send(message, "Выбери тему:", menu)
             return
 
@@ -443,7 +474,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
             return
 
         vacancy = ""
-        if text in TOPICS:
+        if text in config.topics:
             topic = text
         elif text == "Быстрая тренировка":
             topic = "Смешанная тренировка"

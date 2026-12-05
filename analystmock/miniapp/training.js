@@ -47,6 +47,7 @@ function setTrainingBusy(busy) {
   trainingBusy = busy;
   $("training-content").setAttribute("aria-busy", String(busy));
   $("training").disabled = busy;
+  $("direction").disabled = busy || Boolean(profile.training.active);
   for (const control of $("training-content").querySelectorAll("button, textarea")) {
     control.disabled = busy;
   }
@@ -54,25 +55,39 @@ function setTrainingBusy(busy) {
 
 function updateTraining(updated, command) {
   const draft = $("training-content").querySelector("textarea");
+  const roleChanged = profile.role !== updated.role;
   profile = updated;
   const latest = profile.history[0];
-  if (command.action === "answer" && latest?.id === command.session_id && latest.status === "completed") {
+  if (roleChanged) {
+    trainingView = "session";
+  } else if (command.action === "answer" && latest?.id === command.session_id && latest.status === "completed") {
     trainingView = "complete";
   }
   renderProfile();
   renderTraining();
   const field = $("training-content").querySelector("textarea");
-  if (draft && field && draft.dataset.draftKey === field.dataset.draftKey) {
+  if (!roleChanged && draft && field && draft.dataset.draftKey === field.dataset.draftKey) {
     field.value = draft.value;
     const details = field.closest("details");
     if (details) details.open = true;
   }
   jobsOpened = false;
+  if (roleChanged) {
+    jobsRequest?.abort();
+    $("jobs").replaceChildren();
+    if (!$("vacancies").hidden) {
+      jobsOpened = true;
+      loadJobs(currentScope || "all");
+    }
+  }
 }
 
 async function train(command) {
   if (trainingBusy) return;
   if (command.action !== "review") trainingView = "session";
+  if (command.action === "start" || command.action === "start_vacancy") {
+    command = { ...command, role: profile.role };
+  }
   showPage("practice");
   setTrainingBusy(true);
   setTrainingStatus(trainingMessages[command.action]);
@@ -210,7 +225,7 @@ function renderTraining() {
     task.append(textForm({
       id: "interview-answer",
       label: "Твой ответ",
-      placeholder: "Напиши ответ или вставь SQL-запрос",
+      placeholder: "Напиши ответ",
       submitLabel: "Отправить ответ",
       minLength: 1,
       draftKey: `${active.id}:${active.position}`,

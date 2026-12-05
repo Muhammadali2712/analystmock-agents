@@ -2,9 +2,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Topic = Literal["SQL", "Статистика", "A/B-тесты", "Продуктовые метрики"]
+Topic = Literal[
+    "SQL", "Статистика", "A/B-тесты", "Продуктовые метрики", "HTTP и API", "Базы данных", "Тестирование",
+]
 ReviewTrigger = Literal["user", "automatic"]
-TOPICS = ("SQL", "Статистика", "A/B-тесты", "Продуктовые метрики")
+TOPICS: tuple[Topic, ...] = ("SQL", "Статистика", "A/B-тесты", "Продуктовые метрики")
 
 
 class Question(BaseModel):
