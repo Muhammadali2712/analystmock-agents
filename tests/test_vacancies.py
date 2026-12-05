@@ -107,17 +107,25 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_backend_search_keeps_only_relevant_titles_and_uses_backend_skills(self):
         requests = []
+        titles = {
+            "301": "Junior Backend-разработчик (Python/Django)",
+            "302": "Senior Backend Developer",
+            "303": "Product Analyst",
+            "304": "Manual QA Engineer (Backend, Junior)",
+            "305": "Python backend-разработчик (AI voice agents)",
+            "306": "Инженер по тестированию Backend",
+            "307": "Junior Backend Developer",
+        }
 
         def transport(request):
             requests.append(request)
             if request.url.path == "/vacancies":
                 return httpx.Response(200, json={"items": [
-                    {"id": "301", "name": "Junior Backend-разработчик"},
-                    {"id": "302", "name": "Senior Backend Developer"},
-                    {"id": "303", "name": "Product Analyst"},
+                    {"id": vacancy_id, "name": title} for vacancy_id, title in titles.items()
                 ]})
+            vacancy_id = request.url.path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={
-                "name": "Junior Backend-разработчик",
+                "name": "Backend Test Automation Engineer" if vacancy_id == "307" else titles[vacancy_id],
                 "description": (
                     "<h3>Требования:</h3><ul><li>Опыт работы с HTTP и REST API</li>"
                     "<li>Знание Go</li></ul><h3>Будет плюсом</h3><p>Docker</p>"
@@ -133,7 +141,11 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
         self.assertIn("backend", requests[0].url.params["text"])
-        self.assertEqual([request.url.path for request in requests], ["/vacancies", "/vacancies/301"])
+        self.assertCountEqual(
+            [request.url.path for request in requests],
+            ["/vacancies", "/vacancies/301", "/vacancies/305", "/vacancies/307"],
+        )
+        self.assertEqual([vacancy.title for vacancy in vacancies], [titles["301"], titles["305"]])
         self.assertEqual(vacancies[0].required_skills, ("HTTP и API", "Go"))
         self.assertEqual(vacancies[0].preferred_skills, ("Docker",))
         ranked = rank_vacancies(vacancies, [

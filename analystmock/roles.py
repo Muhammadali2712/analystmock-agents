@@ -15,6 +15,7 @@ class Role:
     vacancy_query: str
     generation_guidance: str
     title_pattern: re.Pattern[str] | None = None
+    excluded_title_pattern: re.Pattern[str] | None = None
 
 
 ROLES: dict[RoleId, Role] = {
@@ -34,5 +35,10 @@ ROLES: dict[RoleId, Role] = {
             "Если язык программирования не указан, принимай ответ словами или псевдокодом."
         ),
         title_pattern=re.compile(r"\b(?:back[\s-]?end|б[эе]к[\s-]?[эе]нд)\b", re.IGNORECASE),
+        excluded_title_pattern=re.compile(
+            r"\b(?:a?qa|sdet|tester|test(?:ing)?[\s-]+(?:automation[\s-]+)?engineer|"
+            r"(?:авто)?тестировщи[кц]\w*|инженер[\s-]+по[\s-]+тестированию)\b",
+            re.IGNORECASE,
+        ),
     ),
 }

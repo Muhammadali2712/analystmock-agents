@@ -263,6 +263,14 @@ class HeadHunter:
 
     async def search(self, area: str | None, remote: bool, *, role: RoleId = DEFAULT_ROLE) -> list[Vacancy]:
         config = ROLES[role]
+
+        def eligible_title(title: str) -> bool:
+            return (
+                SENIOR_TITLE.search(title) is None
+                and (config.title_pattern is None or config.title_pattern.search(title) is not None)
+                and (config.excluded_title_pattern is None or config.excluded_title_pattern.search(title) is None)
+            )
+
         params = [
             ("text", config.vacancy_query),
             ("search_field", "name"), ("experience", "noExperience"), ("experience", "between1And3"),
@@ -275,8 +283,7 @@ class HeadHunter:
         result = await self._get("/vacancies", params=params)
         ids = dict.fromkeys(
             str(item["id"]) for item in result.get("items", [])
-            if item.get("id") and not item.get("archived") and not SENIOR_TITLE.search(item.get("name", ""))
-            and (config.title_pattern is None or config.title_pattern.search(item.get("name", "")))
+            if item.get("id") and not item.get("archived") and eligible_title(item.get("name", ""))
         )
         vacancies = await asyncio.gather(
             *(self.vacancy(vacancy_id, role=role) for vacancy_id in ids), return_exceptions=True,
@@ -286,4 +293,4 @@ class HeadHunter:
                 raise vacancy
         if vacancies and all(isinstance(item, VacancyUnavailable) for item in vacancies):
             raise vacancies[0]
-        return [vacancy for vacancy in vacancies if isinstance(vacancy, Vacancy)]
+        return [vacancy for vacancy in vacancies if isinstance(vacancy, Vacancy) and eligible_title(vacancy.title)]
