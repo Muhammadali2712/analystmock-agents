@@ -255,3 +255,57 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         await self.act("start_vacancy", vacancy_id="12345", role=DEFAULT_ROLE, expected_status=409)
         self.headhunter.vacancy.assert_not_awaited()
         self.assertEqual(self.headhunter.search.await_count, 2)
+
+    async def test_manual_qa_vacancy_opens_qa_training_and_saves_progress(self):
+        vacancy = Vacancy(
+            "67890", "Manual QA Engineer (Backend, Junior)", "Команда", "Москва",
+            "Проверять API, применять техники тест-дизайна и составлять баг-репорты при обнаружении ошибок.",
+            ("Тестирование API", "Тест-дизайн", "Баг-репорты"),
+        )
+        self.headhunter.search.return_value = [vacancy]
+        self.headhunter.vacancy.return_value = vacancy
+        self.trainer.generate.return_value = Quiz(questions=[
+            Question(
+                topic="Тестирование API",
+                prompt=prompt,
+                reference_answer="Отправить запрос и проверить статус, структуру и корректность ответа.",
+                criteria=["Описать входные данные", "Указать ожидаемый результат проверки"],
+            ) for prompt in (
+                "Как проверить GET-запрос для существующего ресурса?",
+                "Как проверить POST-запрос без обязательного поля?",
+                "Как проверить обработку запроса с неизвестным идентификатором?",
+            )
+        ])
+
+        profile = await self.act("select_role", role="qa")
+        self.assertEqual(profile["role"], "qa")
+        self.assertIn("Тест-дизайн", profile["training"]["modes"])
+        self.assertIn("Баг-репорты", profile["training"]["modes"])
+        self.assertNotIn("HTTP и API", profile["training"]["modes"])
+        response = await self.client.post("/api/vacancies?scope=all&role=qa", data=signed_data())
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await response.json())["items"][0]["id"], vacancy.id)
+        self.headhunter.search.assert_awaited_once_with(None, False, role="qa")
+
+        profile = await self.act("start_vacancy", vacancy_id=vacancy.id, role="qa")
+        active = profile["training"]["active"]
+        session_id = active["id"]
+        self.assertEqual(active["topic"], "Тестирование API")
+        self.headhunter.vacancy.assert_awaited_once_with(vacancy.id, role="qa")
+        self.assertEqual(self.trainer.generate.await_args.kwargs["role"], "qa")
+        self.assertIn(vacancy.title, self.trainer.generate.await_args.args[1])
+
+        for position in range(3):
+            profile = await self.act(
+                "answer", session_id=session_id, position=position, text="Проверю статус и тело ответа.",
+            )
+            if position < 2:
+                await self.act("next", session_id=session_id, position=position)
+
+        self.assertEqual(self.trainer.grade.await_args.kwargs["role"], "qa")
+        self.assertEqual(profile["completed"], 1)
+        states = {topic["name"]: topic["state"] for topic in profile["topics"]}
+        self.assertEqual(states["Тестирование API"], "confirmed")
+        self.assertEqual(profile["history"][0]["id"], session_id)
+        profile = await self.act("select_role", role="backend")
+        self.assertEqual(profile["history"], [])

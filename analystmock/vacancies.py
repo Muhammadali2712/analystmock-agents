@@ -48,6 +48,20 @@ SKILL_PATTERNS_BY_ROLE = {
         "PHP": r"\bphp\b",
         "Kafka": r"\bkafka\b",
     },
+    "qa": {
+        "Тест-дизайн": (
+            r"\bтест[\s-]?дизайн\w*|\btest[\s-]+design\b|\bкласс\w* эквивалентност\w*|\bграничн\w* значен\w*"
+        ),
+        "Тестирование API": r"\bтестировани\w*\s+(?:rest[\s-]+)?api\b|\bapi[\s-]+(?:test\w*|тестировани\w*)",
+        "Баг-репорты": r"\bбаг[\s-]?репорт\w*|\bbug[\s-]+report\w*|\bописани\w* дефект\w*",
+        "SQL": r"\bsql\b",
+        "Postman": r"\bpostman\b",
+        "Swagger": r"\bswagger\b",
+        "DevTools": r"\bdevtools\b",
+        "Jira": r"\bjira\b",
+        "TestRail": r"\btestrail\b",
+        "Git": r"\bgit\b",
+    },
 }
 VACANCY_ID = re.compile(r"[0-9]{1,14}")
 SENIOR_TITLE = re.compile(

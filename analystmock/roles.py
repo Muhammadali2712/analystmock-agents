@@ -4,7 +4,7 @@ from typing import Literal
 
 from analystmock.models import TOPICS, Topic
 
-RoleId = Literal["product_analyst", "backend"]
+RoleId = Literal["product_analyst", "backend", "qa"]
 DEFAULT_ROLE: RoleId = "product_analyst"
 
 
@@ -38,6 +38,28 @@ ROLES: dict[RoleId, Role] = {
         excluded_title_pattern=re.compile(
             r"\b(?:a?qa|sdet|tester|test(?:ing)?[\s-]+(?:automation[\s-]+)?engineer|"
             r"(?:авто)?тестировщи[кц]\w*|инженер[\s-]+по[\s-]+тестированию)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "qa": Role(
+        label="Junior QA (ручное тестирование)",
+        topics=("Тест-дизайн", "Тестирование API", "Баг-репорты", "SQL"),
+        vacancy_query='"manual qa" OR "qa engineer" OR "qa-инженер" OR "тестировщик" OR "инженер по тестированию"',
+        generation_guidance=(
+            "Давай практические задачи по ручному тестированию приложений. Для тест-дизайна "
+            "задай поведение функции и ограничения, чтобы кандидат мог выбрать классы и границы. "
+            "Для тестирования API укажи контракт и попроси подобрать позитивные и негативные проверки. "
+            "Для баг-репорта дай окружение, наблюдаемое поведение и достаточно сведений для воспроизведения."
+        ),
+        title_pattern=re.compile(
+            r"\b(?:qa|(?:manual|software)[\s-]+tester|тестировщи[кц]\w*|"
+            r"инженер[\s-]+по[\s-]+тестированию)\b",
+            re.IGNORECASE,
+        ),
+        excluded_title_pattern=re.compile(
+            r"\b(?:aqa|sdet|автотестировщи[кц]\w*|qa[\s-]+automation|test[\s-]+automation|"
+            r"automation[\s-]+(?:qa|tester|test(?:ing)?[\s-]+engineer)|"
+            r"(?:автоматизац\w*|автоматизирова\w*|нагрузочн\w*)[\s-]+тестировани\w*)\b",
             re.IGNORECASE,
         ),
     ),

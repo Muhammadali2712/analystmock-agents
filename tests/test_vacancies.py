@@ -157,3 +157,49 @@ class HeadHunterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(matches["Go"], "unmeasured")
         self.assertEqual(matches["PostgreSQL"], "unmeasured")
         self.assertNotIn("SQL", matches)
+
+    async def test_manual_qa_search_matches_qa_skills_and_filters_other_roles(self):
+        requests = []
+        titles = {
+            "401": "Manual QA Engineer (Backend, Junior)",
+            "402": "Junior QA Automation Engineer",
+            "403": "Backend Developer",
+            "404": "Senior QA Engineer",
+            "405": "Младший тестировщик ПО",
+        }
+
+        def transport(request):
+            requests.append(request)
+            vacancy_id = request.url.path.rsplit("/", 1)[-1]
+            if request.url.path == "/vacancies":
+                return httpx.Response(200, json={"items": [
+                    {"id": item_id, "name": title} for item_id, title in titles.items()
+                ]})
+            return httpx.Response(200, json={
+                "name": titles[vacancy_id],
+                "description": (
+                    "<h3>Требования</h3><ul><li>Техники тест-дизайна</li>"
+                    "<li>Тестирование REST API</li><li>Оформление баг-репортов</li></ul>"
+                    "<h3>Будет плюсом</h3><p>Postman</p>"
+                ),
+            })
+
+        api = HeadHunter("test-token", "AnalystMock/1.0 (test@example.com)")
+        await api.close()
+        api.client = httpx.AsyncClient(base_url="https://api.hh.ru", transport=httpx.MockTransport(transport))
+        try:
+            vacancies = await api.search(None, False, role="qa")
+        finally:
+            await api.close()
+
+        self.assertIn("manual qa", requests[0].url.params["text"])
+        self.assertCountEqual(
+            [request.url.path for request in requests], ["/vacancies", "/vacancies/401", "/vacancies/405"],
+        )
+        self.assertEqual([vacancy.title for vacancy in vacancies], [titles["401"], titles["405"]])
+        self.assertEqual(vacancies[0].required_skills, ("Тест-дизайн", "Тестирование API", "Баг-репорты"))
+        self.assertEqual(vacancies[0].preferred_skills, ("Postman",))
+        ranked = rank_vacancies(vacancies, [{"topic": "Тестирование API", "count": 3, "average": 8}])
+        matches = {match.name: match.state for match in ranked[0].matches}
+        self.assertEqual(matches["Тестирование API"], "confirmed")
+        self.assertEqual(matches["Postman"], "unmeasured")

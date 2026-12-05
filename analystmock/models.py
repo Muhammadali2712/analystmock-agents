@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Topic = Literal[
     "SQL", "Статистика", "A/B-тесты", "Продуктовые метрики", "HTTP и API", "Базы данных", "Тестирование",
+    "Тест-дизайн", "Тестирование API", "Баг-репорты",
 ]
 ReviewTrigger = Literal["user", "automatic"]
 TOPICS: tuple[Topic, ...] = ("SQL", "Статистика", "A/B-тесты", "Продуктовые метрики")
