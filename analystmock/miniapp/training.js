@@ -70,6 +70,8 @@ function updateTraining(updated, command) {
   }
   renderProfile();
   renderTraining();
+  const lastReview = $("summary-last-review");
+  if (command.action === "review" && lastReview) lastReview.open = true;
   const field = $("training-content").querySelector("textarea");
   if (!roleChanged && draft && field && draft.dataset.draftKey === field.dataset.draftKey) {
     field.value = draft.value;
@@ -192,9 +194,81 @@ function reportCard(report, includeQuestion = false) {
   return card;
 }
 
+function summaryCards(result, modes, active) {
+  const card = element("article", "card report-card");
+  const heading = element("div", "row");
+  const average = element("div", "history-outcome");
+  average.append(
+    element("span", "meta", "Средний балл"),
+    element("strong", "score training-average", score(result.average)),
+  );
+  heading.append(element("h2", "", "Итоги тренировки"), average);
+  card.append(
+    heading,
+    element("p", "meta", `${result.label} · Ответы ${result.answered}/${result.total} · Оценено ${result.graded}`),
+  );
+
+  if (result.topics.length) {
+    card.append(element("h3", "", "Баллы по темам"));
+    for (const topic of result.topics) {
+      const row = element("div", "row");
+      row.append(element("span", "", topic.name), element("span", "score", score(topic.average)));
+      card.append(row);
+    }
+  }
+  if (result.losses.length) {
+    card.append(element("h3", "", "Где снизили балл"));
+    for (const part of result.losses) {
+      card.append(element("p", "meta", `${part.name} · ${part.count} из ${result.graded} оценённых ответов`));
+    }
+  }
+  if (result.repeated_errors.length) {
+    card.append(element("h3", "", "Повторяющиеся замечания"));
+    for (const error of result.repeated_errors) {
+      card.append(element("p", "report-copy", `${error.text} В ${error.count} ответах.`));
+    }
+  }
+
+  const cards = [card];
+  const focus = result.next_topic;
+  if (focus && modes.includes(focus.name) && !active) {
+    const practice = element("article", "card mode-card");
+    practice.append(
+      element("h2", "", "Что потренировать"),
+      element("p", "meta", `${focus.name} · ${score(focus.average)} в этой тренировке`),
+      actionButton(`Тренировать «${focus.name}» · 10 вопросов`, "button primary", () => {
+        train({ action: "start", topic: focus.name, question_count: SKILL_QUESTION_COUNT });
+      }),
+    );
+    cards.push(practice);
+  }
+
+  const questions = element("details", "card guide");
+  questions.append(element("summary", "", "Разбор по вопросам"));
+  const list = element("div", "stack result-questions");
+  for (const question of result.questions) {
+    const row = element("details", "submitted-answer");
+    const mark = question.state === "scored" ? score(question.score)
+      : question.state === "self_check" ? "Самопроверка" : "Спорная оценка";
+    row.append(
+      element("summary", "", `Вопрос ${question.position + 1} · ${question.topic} · ${mark}`),
+      element("p", "report-copy", question.prompt),
+    );
+    if (question.criteria.length) {
+      const parts = question.criteria.map((part) => `${part.name} ${part.score}/${part.max}`);
+      row.append(element("p", "meta", parts.join(" · ")));
+    }
+    for (const error of question.errors) row.append(element("p", "report-copy", error));
+    list.append(row);
+  }
+  questions.append(list);
+  cards.push(questions);
+  return cards;
+}
+
 function renderTraining() {
   const root = $("training-content");
-  const { active, modes, report } = profile.training;
+  const { active, modes, report, summary } = profile.training;
   if (trainingView === "report") {
     root.replaceChildren(reportCard(report, true), actionButton(
       active ? "К тренировке" : "Выбрать тренировку", "button primary", () => viewTraining(),
@@ -202,13 +276,20 @@ function renderTraining() {
     return;
   }
   if (trainingView === "complete") {
-    const result = notice("Тренировка завершена", "Результат сохранён в истории и прогрессе.");
+    const cards = summary ? summaryCards(summary, modes, active)
+      : [notice("Тренировка завершена", "Результат сохранён в истории и прогрессе.")];
+    if (report && (!summary || summary.questions.at(-1)?.id === report.id)) {
+      const last = element("details", "card guide");
+      last.id = "summary-last-review";
+      last.append(element("summary", "", "Последний разбор"), reportCard(report, true));
+      cards.push(last);
+    }
     const actions = element("div", "training-actions");
     actions.append(
-      actionButton("Новая тренировка", "button primary", () => viewTraining()),
+      actionButton(active ? "К активной тренировке" : "Новая тренировка", "button secondary", () => viewTraining()),
       actionButton("Мой прогресс", "button secondary", () => showPage("skills")),
     );
-    root.replaceChildren(result, reportCard(report, true), actions);
+    root.replaceChildren(...cards, actions);
     return;
   }
   if (!active) {
@@ -303,6 +384,29 @@ function demoQuestion(session) {
   return { ...session, topic, prompt: demoPrompts[topic][session.position] };
 }
 
+function demoTrainingSummary(session, lastAnswerId) {
+  const counts = new Map();
+  const questions = Array.from({ length: session.total }, (_, position) => {
+    const { topic, prompt } = demoQuestion({ ...session, position });
+    counts.set(topic, (counts.get(topic) ?? 0) + 1);
+    return {
+      id: lastAnswerId - session.total + position + 1, position, topic, prompt,
+      state: "scored", score: 8, errors: [],
+      criteria: [
+        { name: "Правильность", score: 5, max: 5 },
+        { name: "Полнота", score: 1, max: 3 },
+        { name: "Понятность", score: 2, max: 2 },
+      ],
+    };
+  });
+  return {
+    id: session.id, label: session.label, total: session.total, answered: session.total,
+    graded: session.total, average: 8, questions,
+    topics: Array.from(counts, ([name, count]) => ({ name, count, average: 8 })),
+    losses: [{ name: "Полнота", count: session.total }], repeated_errors: [], next_topic: null,
+  };
+}
+
 function applyDemoTraining(command) {
   const updated = structuredClone(profile);
   const state = updated.training;
@@ -335,6 +439,7 @@ function applyDemoTraining(command) {
       if (latest.answered === question.total) {
         latest.status = "completed";
         updated.completed += 1;
+        state.summary = demoTrainingSummary(question, state.report.id);
         state.active = null;
       } else {
         question.awaiting_next = true;

@@ -31,6 +31,7 @@ class Answer:
     feedback: Feedback
     flagged: bool
     role: RoleId = DEFAULT_ROLE
+    position: int = 0
 
 
 class Store:
@@ -211,6 +212,14 @@ class Store:
         answer = self.latest_answer(user_id)
         return answer.feedback if answer else None
 
+    @staticmethod
+    def _answer(row: sqlite3.Row, quiz: Quiz, role: RoleId) -> Answer:
+        return Answer(
+            id=row["id"], question=quiz.questions[row["position"]], text=row["answer"],
+            feedback=Feedback.model_validate_json(row["feedback"]), flagged=bool(row["flagged"]),
+            role=role, position=row["position"],
+        )
+
     def latest_answer(self, user_id: int) -> Answer | None:
         row = self.connection.execute(
             """SELECT a.id, a.position, a.answer, a.feedback, a.flagged, s.quiz, s.role
@@ -220,10 +229,23 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        return Answer(
-            row["id"], Quiz.model_validate_json(row["quiz"]).questions[row["position"]],
-            row["answer"], Feedback.model_validate_json(row["feedback"]), bool(row["flagged"]), row["role"],
-        )
+        return self._answer(row, Quiz.model_validate_json(row["quiz"]), row["role"])
+
+    def latest_completed(self, user_id: int) -> tuple[Session, list[Answer]] | None:
+        row = self.connection.execute(
+            """SELECT * FROM sessions WHERE user_id = ? AND role = ? AND status = 'completed'
+               ORDER BY id DESC LIMIT 1""",
+            (user_id, self.selected_role(user_id)),
+        ).fetchone()
+        session = self._session(row)
+        if session is None:
+            return None
+        rows = self.connection.execute(
+            """SELECT id, position, answer, feedback, flagged FROM answers
+               WHERE session_id = ? AND user_id = ? ORDER BY position""",
+            (session.id, user_id),
+        ).fetchall()
+        return session, [self._answer(answer, session.quiz, session.role) for answer in rows]
 
     def flag_answer(self, user_id: int, answer_id: int) -> None:
         with self.connection:

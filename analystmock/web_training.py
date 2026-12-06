@@ -6,6 +6,7 @@ from analystmock.bot import answer_report
 from analystmock.models import SHORT_QUESTION_COUNT, SKILL_QUESTION_COUNT, QuestionCount
 from analystmock.roles import ROLES, RoleId
 from analystmock.service import TrainingService, UserNotice
+from analystmock.training_summary import latest_training_summary
 from analystmock.vacancies import HeadHunter
 
 
@@ -58,7 +59,7 @@ def training_state(service: TrainingService, user_id: int, role: RoleId) -> dict
     modes = [*ROLES[role].topics, "Смешанная тренировка", "По вакансии"]
     if service.available_topics is not None:
         modes = [mode for mode in modes if mode in service.available_topics]
-    return {"active": active, "report": report, "modes": modes}
+    return {"active": active, "report": report, "modes": modes, "summary": latest_training_summary(store, user_id)}
 
 
 async def apply_training_action(

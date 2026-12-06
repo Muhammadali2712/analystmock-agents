@@ -305,6 +305,11 @@ p { line-height: 1.5; }
   padding: 12px;
 }
 
+.history-outcome {
+  display: grid;
+  justify-items: end;
+}
+
 .history-symbol {
   display: grid;
   place-items: center;
@@ -526,6 +531,9 @@ progress::-moz-progress-bar { border-radius: 20px; background: #78a34e; }
 }
 
 .submitted-answer p { margin-top: 7px; }
+
+.training-average { font-size: 1.4rem; }
+.result-questions, .guide > .report-card { margin-top: 10px; }
 
 .nav {
   position: fixed;

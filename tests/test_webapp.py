@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from aiohttp.test_utils import TestClient, TestServer
 
 from analystmock.db import Store
-from analystmock.models import Feedback, IndependentReview, Question, Quiz
+from analystmock.models import Feedback, IndependentReview, Question, Quiz, ReviewOutcome
 from analystmock.roles import DEFAULT_ROLE
 from analystmock.service import TrainingService
 from analystmock.sql_bank import make_sql_quiz
@@ -46,6 +46,7 @@ class MiniAppTests(IsolatedAsyncioTestCase):
         }
         self.store.active.return_value = None
         self.store.latest_answer.return_value = None
+        self.store.latest_completed.return_value = None
         self.store.history.side_effect = lambda user_id: [{"id": user_id}]
         self.store.selected_role.return_value = DEFAULT_ROLE
         service = TrainingService(self.store, None)
@@ -147,11 +148,64 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.assertIsNone(profile["training"]["active"])
         self.assertEqual(profile["completed"], 1)
         self.assertEqual(profile["history"][0]["status"], "completed")
+        summary = profile["training"]["summary"]
+        self.assertEqual(summary["id"], session_id)
+        self.assertEqual((summary["answered"], summary["graded"], summary["average"]), (5, 5, 8))
         profile = await self.act("review", answer_id=report["id"])
         self.assertIn("Баллы подтверждены", profile["training"]["report"]["body"])
         self.assertFalse(profile["training"]["report"]["can_review"])
         self.assertEqual(self.trainer.grade.await_count, 5)
         self.trainer.review.assert_awaited_once()
+
+    async def test_summary_excludes_disputed_scores_and_updates_after_review(self):
+        source = self.trainer.generate.return_value.questions
+        topics = ["Статистика", "Статистика", "SQL", "Статистика", "A/B-тесты"]
+        quiz = Quiz(questions=[
+            question.model_copy(update={"topic": topic}) for question, topic in zip(source, topics, strict=True)
+        ])
+        session = self.store.create(11, "Смешанная тренировка", quiz)
+        baseline = self.trainer.grade.return_value
+        strong = baseline.model_copy(update={"correctness": 5, "completeness": 3, "clarity": 2})
+        error = "Не указан объём выборки."
+        grades = [
+            baseline.model_copy(update={"correctness": 2, "completeness": 2, "errors": [error, error]}),
+            baseline.model_copy(update={"correctness": 3, "completeness": 2, "errors": [error.lower().rstrip(".")]}),
+            strong,
+            baseline.model_copy(update={"uncertain": True, "errors": [error]}),
+            baseline.model_copy(update={"errors": [error]}),
+        ]
+        for position, feedback in enumerate(grades):
+            self.store.save_answer(session, position + 1, "Ответ пользователя.", feedback)
+            if position + 1 < len(grades):
+                session = self.store.next_question(11)
+        self.store.flag_latest(11)
+
+        async def overview(user_id=11):
+            response = await self.client.post("/api/overview", data=signed_data(user_id))
+            self.assertEqual(response.status, 200)
+            return (await response.json())["training"]["summary"]
+
+        summary = await overview()
+        self.assertEqual((summary["answered"], summary["graded"], summary["average"]), (5, 3, 7))
+        self.assertEqual(summary["next_topic"], {"name": "Статистика", "count": 2, "average": 5.5})
+        self.assertEqual(summary["repeated_errors"], [{"text": error, "count": 2}])
+        self.assertEqual([row["score"] for row in summary["questions"]], [5, 6, 10, None, None])
+        self.assertEqual(summary["losses"], [
+            {"name": name, "count": 2} for name in ("Правильность", "Полнота", "Понятность")
+        ])
+        self.assertIsNone(await overview(22))
+
+        answer = self.store.latest_answer(11)
+        self.store.save_review(11, answer.id, ReviewOutcome(
+            original=answer.feedback,
+            independent=IndependentReview(**strong.model_dump(exclude={"mode"}), reason="Критерии выполнены."),
+            accepted=strong, reason="Критерии выполнены.", trigger="user",
+        ))
+        updated = await overview()
+        self.assertEqual((updated["graded"], updated["average"]), (4, 7.75))
+        self.assertEqual(updated["questions"][-1]["score"], 10)
+        profile = await self.act("select_role", role="backend")
+        self.assertIsNone(profile["training"]["summary"])
 
     async def test_three_question_session_can_resume_and_repeated_answers_are_not_regraded(self):
         quiz = Quiz(questions=self.trainer.generate.return_value.questions[:3])
@@ -353,6 +407,7 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.trainer.grade.await_count, 10)
         self.assertEqual(profile["completed"], 2)
         self.assertEqual([(row["answered"], row["total"]) for row in profile["history"]], [(10, 10), (3, 3)])
+        self.assertEqual(len(profile["training"]["summary"]["questions"]), 10)
 
     async def test_skills_and_sql_results_follow_selected_role(self):
         analyst_quiz = make_sql_quiz([])

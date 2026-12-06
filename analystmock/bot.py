@@ -11,6 +11,7 @@ from analystmock.db import Answer, Store
 from analystmock.models import Feedback, ReviewOutcome
 from analystmock.roles import DEFAULT_ROLE, ROLES
 from analystmock.service import TrainingService, UserNotice
+from analystmock.training_summary import latest_training_summary
 from analystmock.vacancies import (
     MIN_ANSWERS,
     SEARCH_LOCATIONS,
@@ -445,13 +446,20 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                 feedback, active = await service.answer(user_id, message.message_id, text)
             await send(message, latest_report(store, user_id), current_menu(service, user_id))
             if active is None:
-                message_text = (
-                    "Тренировка завершена. Прогресс сохранён без баллов."
-                    if feedback.mode == "self_check"
-                    else "Тренировка завершена. Результаты сохранены в «Мой прогресс». "
-                         "Чтобы перепроверить последний ответ, нажми /flag."
-                )
-                await send(message, message_text, current_menu(service, user_id))
+                summary = latest_training_summary(store, user_id)
+                lines = ["Тренировка завершена."]
+                if summary and summary["average"] is not None:
+                    lines.append(
+                        f"Средний балл {summary['average']:.1f}/10. "
+                        f"Оценено {summary['graded']} из {summary['answered']} ответов."
+                    )
+                if summary and summary["next_topic"]:
+                    lines.append(f"Стоит повторить тему «{summary['next_topic']['name']}».")
+                if feedback.mode == "self_check":
+                    lines.append("Результаты самопроверки сохранены в истории.")
+                else:
+                    lines.append("Чтобы перепроверить последний ответ, нажми /flag.")
+                await send(message, "\n".join(lines), current_menu(service, user_id))
             return
 
         if text == "По теме":

@@ -24,7 +24,8 @@ const demoProfile = {
   role: "product_analyst", roles: [{ id: "product_analyst", label: "Product Analyst" }],
   topics, vacancies_enabled: true, focus: "Статистика", uncertain: 0, flagged: 0,
   training: {
-    active: null, report: null, modes: [...topics.map((topic) => topic.name), MIXED_TRAINING, VACANCY_TRAINING],
+    active: null, report: null, summary: null,
+    modes: [...topics.map((topic) => topic.name), MIXED_TRAINING, VACANCY_TRAINING],
   },
   history: [
     { id: 3, label: "SQL", created_at: "2026-11-28 12:00:00", status: "completed", answered: 3, average: 9 },
@@ -97,7 +98,12 @@ function renderProfile() {
     const total = session.total ?? 3;
     const summary = [date, statusNames[session.status], `Ответы ${session.answered}/${total}`];
     info.append(element("h3", "", session.label), element("p", "meta", summary.filter(Boolean).join(" · ")));
-    row.append(symbol, info, element("span", "score", score(session.average)));
+    const outcome = element("div", "history-outcome");
+    outcome.append(element("span", "score", score(session.average)));
+    if (profile.training.summary?.id === session.id) {
+      outcome.append(actionButton("Итоги", "text-button", () => viewTraining("complete")));
+    }
+    row.append(symbol, info, outcome);
     return row;
   });
   $("history").replaceChildren(...(history.length ? history : [
