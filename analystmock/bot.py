@@ -51,7 +51,9 @@ HELP = (
     "AnalystMock помогает готовиться к собеседованиям.\n\n"
     "Выбери направление кнопкой «Направление» или командой /role. "
     "Выбери тему, смешанную тренировку или пришли текст вакансии. "
-    "В каждой тренировке 3 вопроса. Отвечай одним текстовым сообщением.\n\n"
+    "В чате можно начать тренировку из пяти вопросов. "
+    "В Mini App из раздела «Навыки» можно запустить десять вопросов по одной теме. "
+    "Отвечай одним текстовым сообщением.\n\n"
     "Оценка: правильность 0-5, полнота 0-3, понятность 0-2. "
     "AI может ошибаться. Если сомневаешься в разборе, нажми «Ошибка в разборе» "
     "или /flag. Ревьюер сверит твой ответ с критериями. Спорные оценки не входят в средние баллы.\n\n"
@@ -199,7 +201,7 @@ class AccessMiddleware(BaseMiddleware):
 async def show_question(message: Message, session) -> None:
     await send(
         message,
-        f"Вопрос {session.position + 1}/3 · {session.question.topic}\n\n"
+        f"Вопрос {session.position + 1}/{len(session.quiz.questions)} · {session.question.topic}\n\n"
         f"{session.question.prompt}\n\nОтправь ответ одним сообщением.",
         ANSWER_MENU,
     )
@@ -325,11 +327,11 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
             else:
                 store.set_vacancy_mode(user_id, False)
                 intro = (
-                    "Привет! Я AnalystMock. Задам 3 вопроса по SQL, а после каждого ответа "
+                    "Привет! Я AnalystMock. Задам 5 вопросов по SQL, а после каждого ответа "
                     "покажу критерии и пример решения. Выбери SQL, чтобы начать. Правила: /help."
                     if service.available_topics == frozenset({"SQL"})
                     else "Привет! Я AnalystMock. Помогу потренироваться перед собеседованием "
-                         f"по направлению «{config.label}». Задам 3 вопроса и разберу твои ответы.\n\n"
+                         f"по направлению «{config.label}». Задам 5 вопросов и разберу твои ответы.\n\n"
                          "Выбери, с чего начнём. Правила и информация об обработке ответов: /help."
                 )
                 await send(message, intro, current_menu(service, user_id))
@@ -338,7 +340,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
         if command == "/help":
             if service.available_topics == frozenset({"SQL"}):
                 help_text = (
-                    "Сейчас доступны три SQL-вопроса за тренировку. Ответь одним сообщением, "
+                    "Сейчас доступны пять SQL-вопросов за тренировку. Ответь одним сообщением, "
                     "затем сравни ответ с критериями и примером. Автоматических баллов нет.\n\n"
                     "/start - меню, /next - следующий вопрос, /progress - прогресс, "
                     "/history - история, /review - последний разбор, "
@@ -407,7 +409,7 @@ def create_router(settings, service: TrainingService, headhunter: HeadHunter | N
                 score = f"{row['average']:.1f}/10" if row["average"] is not None else "нет оценки"
                 lines.append(
                     f"{row['created_at']} · {row['label']}\n"
-                    f"{labels[row['status']]} · ответов {row['answered']}/3 · {score}"
+                    f"{labels[row['status']]} · ответов {row['answered']}/{row['total']} · {score}"
                 )
             await send(message, "\n\n".join(lines) if rows else "Тренировок пока нет.", current_menu(service, user_id))
             return

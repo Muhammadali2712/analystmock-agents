@@ -1,5 +1,7 @@
+from collections.abc import Callable
+
 from analystmock.ai import AIUnavailable
-from analystmock.models import Feedback, Question, Quiz, ReviewOutcome, ReviewTrigger
+from analystmock.models import SHORT_QUESTION_COUNT, Feedback, Question, QuestionCount, Quiz, ReviewOutcome, ReviewTrigger
 from analystmock.roles import DEFAULT_ROLE, RoleId
 from analystmock.sql_verification import SQLVerification, verify_sql
 
@@ -10,12 +12,24 @@ class Interviewer:
         self.question_banks = question_banks
 
     async def prepare(
-        self, topic: str, vacancy: str, recent: list[str], focus_topics: tuple[str, ...], *, role: RoleId,
+        self, topic: str, vacancy: str, recent: list[str], focus_topics: tuple[str, ...], *,
+        role: RoleId, question_count: QuestionCount, reserve_generation: Callable[[], None],
     ) -> Quiz:
         if topic in self.question_banks:
-            quiz = self.question_banks[topic](recent)
+            quiz = self.question_banks[topic](recent, question_count=question_count)
         else:
-            quiz = await self.trainer.generate(topic, vacancy, recent, focus_topics=focus_topics, role=role)
+            questions = []
+            seen = [prompt[:400] for prompt in recent[:SHORT_QUESTION_COUNT]]
+            for _ in range(question_count // SHORT_QUESTION_COUNT):
+                reserve_generation()
+                batch = await self.trainer.generate(topic, vacancy, seen, focus_topics=focus_topics, role=role)
+                if len(batch.questions) != SHORT_QUESTION_COUNT:
+                    raise AIUnavailable("Получено неверное число вопросов. Попробуй запустить тренировку ещё раз.")
+                questions.extend(batch.questions)
+                seen = [*seen, *(question.prompt[:400] for question in batch.questions)]
+            quiz = Quiz(questions=questions)
+        if len(quiz.questions) != question_count:
+            raise AIUnavailable("Получено неверное число вопросов. Попробуй запустить тренировку ещё раз.")
         prompts = {question.prompt.strip().casefold() for question in quiz.questions}
         if len(prompts) != len(quiz.questions):
             raise AIUnavailable("AI повторил вопросы. Попробуй запустить тренировку ещё раз.")

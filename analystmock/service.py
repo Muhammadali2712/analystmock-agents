@@ -5,7 +5,14 @@ from weakref import WeakValueDictionary
 from analystmock.agents import Evaluator, Interviewer, Reviewer
 from analystmock.ai import AIUnavailable
 from analystmock.db import Answer, Store
-from analystmock.models import Feedback, ReviewOutcome, ReviewTrigger
+from analystmock.models import (
+    SHORT_QUESTION_COUNT,
+    SKILL_QUESTION_COUNT,
+    Feedback,
+    QuestionCount,
+    ReviewOutcome,
+    ReviewTrigger,
+)
 from analystmock.roles import DEFAULT_ROLE, ROLES, RoleId
 from analystmock.sql_verification import SQLVerification, verify_sql
 
@@ -53,27 +60,30 @@ class TrainingService:
         if not self.store.reserve_request(user_id, self.daily_limit):
             raise UserNotice("На сегодня лимит AI-запросов исчерпан. Он обновится в 03:00 по Москве.")
 
-    async def start(self, user_id: int, topic: str, vacancy: str = ""):
+    async def start(
+        self, user_id: int, topic: str, vacancy: str = "", *, question_count: QuestionCount = SHORT_QUESTION_COUNT,
+    ):
         if self.store.active(user_id):
             raise UserNotice("У тебя уже есть тренировка. Продолжи её или заверши командой /cancel.")
         role = self.store.selected_role(user_id)
         role_topics = ROLES[role].topics
         if topic not in (*role_topics, "Смешанная тренировка", "По вакансии"):
             raise UserNotice("Выбери тему для своего направления.")
+        if question_count == SKILL_QUESTION_COUNT and topic not in role_topics:
+            raise UserNotice("Для полной тренировки выбери конкретный навык.")
         if self.available_topics is not None and topic not in self.available_topics:
             raise UserNotice("Сейчас доступна тренировка по SQL с самопроверкой. Выбери SQL в меню.")
         if topic == "По вакансии":
             text = vacancy.strip()
             if len(text) < 60 or len(text) > 4000 or (text.startswith(("http://", "https://")) and " " not in text):
                 raise UserNotice("Пришли текст требований и обязанностей из вакансии, от 60 до 4000 символов.")
-        if topic not in self.question_banks:
-            self._reserve(user_id)
         focus_topics = ()
         if topic in {"Смешанная тренировка", "По вакансии"}:
             topics = self.store.statistics(user_id)["topics"]
             focus_topics = tuple(row["topic"] for row in topics if row["average"] < 8)
         quiz = await self.interviewer.prepare(
             topic, vacancy, self.store.recent_questions(user_id), focus_topics, role=role,
+            question_count=question_count, reserve_generation=lambda: self._reserve(user_id),
         )
         if any(question.topic not in role_topics for question in quiz.questions) or (
             topic in role_topics and any(question.topic != topic for question in quiz.questions)
@@ -81,8 +91,8 @@ class TrainingService:
             raise AIUnavailable("AI выбрал другую тему. Попробуй запустить тренировку ещё раз.")
         return self.store.create(user_id, topic, quiz, role=role)
 
-    async def answer(self, user_id: int, message_id: int, text: str):
-        if self.store.processed(user_id, message_id):
+    async def answer(self, user_id: int, message_id: int | None, text: str):
+        if message_id is not None and self.store.processed(user_id, message_id):
             raise UserNotice("Этот ответ уже сохранён. Нажми /start, чтобы продолжить.")
         session = self.store.active(user_id)
         if session is None:

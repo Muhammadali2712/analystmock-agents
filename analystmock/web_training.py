@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from analystmock.bot import answer_report
+from analystmock.models import SHORT_QUESTION_COUNT, SKILL_QUESTION_COUNT, QuestionCount
 from analystmock.roles import ROLES, RoleId
 from analystmock.service import TrainingService, UserNotice
 from analystmock.vacancies import HeadHunter
@@ -14,10 +15,11 @@ class TrainingAction(BaseModel):
     action: Literal["select_role", "start", "start_vacancy", "answer", "next", "cancel", "review"]
     role: RoleId | None = None
     topic: str = Field(default="", max_length=64)
+    question_count: QuestionCount = SHORT_QUESTION_COUNT
     text: str = Field(default="", max_length=4000)
     vacancy_id: str = Field(default="", max_length=20)
     session_id: int | None = Field(default=None, ge=1)
-    position: int | None = Field(default=None, ge=0, le=2)
+    position: int | None = Field(default=None, ge=0, le=SKILL_QUESTION_COUNT - 1)
     answer_id: int | None = Field(default=None, ge=1)
 
 
@@ -82,9 +84,9 @@ async def apply_training_action(
             vacancy = await headhunter.vacancy(command.vacancy_id, role=role)
             if vacancy is None:
                 raise UserNotice("Вакансия закрыта или недоступна. Обнови подборку.")
-            await service.start(user_id, "По вакансии", vacancy.training_text)
+            await service.start(user_id, "По вакансии", vacancy.training_text, question_count=command.question_count)
         else:
-            await service.start(user_id, command.topic, command.text.strip())
+            await service.start(user_id, command.topic, command.text.strip(), question_count=command.question_count)
         return
 
     if command.action == "review":
@@ -102,9 +104,7 @@ async def apply_training_action(
         case "answer":
             if session.awaiting_next:
                 raise TrainingConflict("Ответ на этот вопрос уже сохранён.")
-            # Сообщения Telegram имеют положительные ID. Веб-ответу назначаем свой ID по номеру вопроса.
-            message_id = -(session.id * 3 + session.position + 1)
-            await service.answer(user_id, message_id, command.text)
+            await service.answer(user_id, None, command.text)
         case "next":
             if not session.awaiting_next:
                 raise TrainingConflict("Сначала отправь ответ на текущий вопрос.")

@@ -94,8 +94,8 @@ function renderProfile() {
     const info = element("div");
     const day = new Date(`${session.created_at.replace(" ", "T")}Z`);
     const date = Number.isNaN(day.getTime()) ? "" : day.toLocaleDateString("ru", { day: "numeric", month: "short" });
-    const summary = [date, statusNames[session.status]];
-    if (session.status !== "completed") summary.push(`Ответы ${session.answered}/3`);
+    const total = session.total ?? 3;
+    const summary = [date, statusNames[session.status], `Ответы ${session.answered}/${total}`];
     info.append(element("h3", "", session.label), element("p", "meta", summary.filter(Boolean).join(" · ")));
     row.append(symbol, info, element("span", "score", score(session.average)));
     return row;
@@ -118,6 +118,14 @@ function renderProfile() {
       element("span", "meta", `Ответов: ${number.format(topic.count)}`),
     );
     card.append(heading, bar, footer);
+    if (profile.training.modes.includes(topic.name)) {
+      const practice = actionButton("Тренировать · 10 вопросов", "button secondary skill-practice", () => {
+        train({ action: "start", topic: topic.name, question_count: SKILL_QUESTION_COUNT });
+      });
+      practice.setAttribute("aria-label", `Тренировать «${topic.name}», 10 вопросов`);
+      practice.disabled = trainingBusy || Boolean(profile.training.active);
+      card.append(practice);
+    }
     return card;
   }));
   const details = $("progress-details");

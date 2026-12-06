@@ -59,10 +59,11 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
 
     def profile(user):
         role = store.selected_role(user.id)
+        role_topics = ROLES[role].topics
         stats = store.statistics(user.id)
-        by_topic = {row["topic"]: row for row in stats["topics"]}
+        by_topic = {row["topic"]: row for row in stats["topics"] if row["topic"] in role_topics}
         topics = []
-        for name in ROLES[role].topics:
+        for name in role_topics:
             row = by_topic.get(name, {})
             match = SkillMatch(name, "unspecified", row.get("count", 0), row.get("average"))
             topics.append({
@@ -86,7 +87,7 @@ def create_web_app(settings, service: TrainingService, headhunter, bot_username:
             "average": total_score / verified if verified else None,
             "uncertain": stats["uncertain"],
             "flagged": stats["flagged"],
-            "focus": stats["topics"][0]["topic"] if stats["topics"] else None,
+            "focus": next(iter(by_topic), None),
             "trend": trend,
             "topics": topics,
             "history": store.history(user.id),

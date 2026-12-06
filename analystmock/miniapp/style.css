@@ -323,6 +323,8 @@ p { line-height: 1.5; }
 
 .row > :first-child { min-width: 0; }
 
+.skill-practice { margin-top: 12px; }
+
 .score {
   color: var(--accent);
   font-weight: 750;

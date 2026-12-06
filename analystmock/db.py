@@ -179,14 +179,18 @@ class Store:
             "SELECT 1 FROM answers WHERE user_id = ? AND message_id = ?", (user_id, message_id)
         ).fetchone() is not None
 
-    def save_answer(self, session: Session, message_id: int, answer: str, feedback: Feedback) -> None:
+    def save_answer(self, session: Session, message_id: int | None, answer: str, feedback: Feedback) -> None:
         finished = session.position == len(session.quiz.questions) - 1
         with self.connection:
+            # Веб-ответы получают отрицательный ID при записи, а Telegram передаёт свой ID сообщения.
             self.connection.execute(
                 """INSERT INTO answers
                    (session_id, user_id, position, message_id, topic, answer, feedback, score, uncertain)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (session.id, session.user_id, session.position, message_id, session.question.topic,
+                   VALUES (?, ?, ?, COALESCE(?, (
+                       SELECT COALESCE(MIN(message_id), 0) - 1
+                       FROM answers WHERE user_id = ? AND message_id < 0
+                   )), ?, ?, ?, ?, ?)""",
+                (session.id, session.user_id, session.position, message_id, session.user_id, session.question.topic,
                  answer, feedback.model_dump_json(), feedback.score, int(feedback.uncertain)),
             )
             self.connection.execute(
@@ -278,6 +282,7 @@ class Store:
     def history(self, user_id: int) -> list[dict]:
         rows = self.connection.execute(
             """SELECT s.id, s.label, s.status, s.created_at, COUNT(a.id) AS answered,
+                      json_array_length(s.quiz, '$.questions') AS total,
                       AVG(CASE WHEN a.uncertain = 0 AND a.flagged = 0 THEN a.score END) AS average
                FROM sessions s LEFT JOIN answers a ON a.session_id = s.id
                WHERE s.user_id = ? AND s.role = ? GROUP BY s.id ORDER BY s.id DESC LIMIT 5""",

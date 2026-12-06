@@ -7,6 +7,9 @@ Topic = Literal[
     "Тест-дизайн", "Тестирование API", "Баг-репорты",
 ]
 ReviewTrigger = Literal["user", "automatic"]
+QuestionCount = Literal[5, 10]
+SHORT_QUESTION_COUNT: QuestionCount = 5
+SKILL_QUESTION_COUNT: QuestionCount = 10
 TOPICS: tuple[Topic, ...] = ("SQL", "Статистика", "A/B-тесты", "Продуктовые метрики")
 
 
@@ -22,7 +25,11 @@ class Question(BaseModel):
 class Quiz(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    questions: list[Question] = Field(min_length=3, max_length=3)
+    questions: list[Question] = Field(min_length=3, max_length=SKILL_QUESTION_COUNT)
+
+
+class ShortQuiz(Quiz):
+    questions: list[Question] = Field(min_length=SHORT_QUESTION_COUNT, max_length=SHORT_QUESTION_COUNT)
 
 
 class Assessment(BaseModel):

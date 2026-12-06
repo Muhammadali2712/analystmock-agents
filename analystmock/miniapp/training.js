@@ -1,5 +1,7 @@
 const MIXED_TRAINING = "Смешанная тренировка";
 const VACANCY_TRAINING = "По вакансии";
+const SHORT_QUESTION_COUNT = 5;
+const SKILL_QUESTION_COUNT = 10;
 const trainingMessages = {
   start: "Готовлю вопросы…",
   start_vacancy: "Готовлю вопросы по вакансии…",
@@ -51,6 +53,9 @@ function setTrainingBusy(busy) {
   for (const control of $("training-content").querySelectorAll("button, textarea")) {
     control.disabled = busy;
   }
+  for (const control of $("skill-cards").querySelectorAll(".skill-practice")) {
+    control.disabled = busy || Boolean(profile.training.active);
+  }
 }
 
 function updateTraining(updated, command) {
@@ -90,7 +95,10 @@ async function train(command) {
   }
   showPage("practice");
   setTrainingBusy(true);
-  setTrainingStatus(trainingMessages[command.action]);
+  const message = command.question_count === SKILL_QUESTION_COUNT
+    ? "Готовлю 10 вопросов по навыку…"
+    : trainingMessages[command.action];
+  setTrainingStatus(message);
   try {
     const updated = demo ? applyDemoTraining(command) : (await api("training", { command })).profile;
     updateTraining(updated, command);
@@ -137,7 +145,7 @@ function modeCards(modes) {
     const quick = element("article", "card mode-card");
     quick.append(
       element("h2", "", "Быстрая тренировка"),
-      element("p", "meta", "Три вопроса по разным темам."),
+      element("p", "meta", "Пять вопросов по разным темам."),
       actionButton("Начать", "button primary", beginQuickTraining),
     );
     cards.push(quick);
@@ -243,27 +251,55 @@ const demoPrompts = {
     "Есть таблица orders с полями user_id и order_id. Как посчитать число заказов по каждому пользователю?",
     "Как найти пользователей, у которых за последние 30 дней было больше трёх заказов?",
     "Чем LEFT JOIN отличается от INNER JOIN? Приведи пример, когда результат будет разным.",
+    "В таблице users есть id, а в orders — id и user_id. Как найти пользователей без заказов?",
+    "Как найти товары с одинаковыми SKU в таблице products(id, sku)? Выведи SKU и число записей.",
+    "В orders есть user_id и created_at. Как найти дату первого заказа каждого пользователя?",
+    "Как найти пользователей хотя бы с одним оплаченным заказом? Поле статуса называется status.",
+    "Как посчитать сумму только оплаченных заказов каждого пользователя в orders(user_id, amount, status)?",
+    "Как найти ежедневное число заказов из таблицы orders(id, created_at) в PostgreSQL?",
+    "Как вывести по три самых дорогих заказа каждого пользователя из orders(id, user_id, amount)?",
   ],
   "Статистика": [
     "Когда медиана лучше среднего описывает типичное значение? Приведи пример.",
     "Почему увеличение выборки снижает неопределённость оценки? Объясни своими словами.",
     "Что показывает доверительный интервал и от чего зависит его ширина?",
+    "В выборке есть несколько очень больших значений. Как проверить, насколько они влияют на вывод?",
+    "Почему корреляции между временем в приложении и покупками недостаточно для вывода о причине?",
+    "Как изменится медиана и среднее ряда 5, 6, 8, 9, 10, если заменить 10 на 100?",
+    "В каких случаях средневзвешенная величина даёт другой результат, чем простое среднее?",
+    "Чем ошибка первого рода отличается от ошибки второго рода на примере проверки гипотезы?",
+    "Когда выборку из пользователей онлайн-сервиса можно считать репрезентативной?",
+    "Что больше влияет на ширину доверительного интервала средней величины: разброс данных или размер выборки?",
   ],
   "A/B-тесты": [
     "В группе A 100 покупок из 2000, в B — 120 из 2000. Как сравнить конверсии?",
     "Какие метрики проверишь перед решением о запуске новой версии продукта?",
     "Почему анализ теста сразу после выхода на значимость может привести к ошибке?",
+    "В A и B ожидали по 50% пользователей, но получили 40% и 60%. Что проверишь перед расчётом эффекта?",
+    "Конверсия выросла, а число возвратов увеличилось. Какие данные нужны, чтобы принять решение о запуске?",
+    "Как выбрать единицу рандомизации для теста новой функции совместного доступа?",
+    "Что произойдёт с результатом теста, если у одного пользователя может быть несколько устройств?",
+    "Как выбрать основную метрику для эксперимента с новым шагом оплаты?",
+    "Оценка эффекта близка к нулю, но интервал широкий. Какие выводы можно сделать?",
+    "Как бы ты определил минимальный эффект, который имеет смысл искать в эксперименте?",
   ],
   "Продуктовые метрики": [
     "Как посчитать D1 retention для когорты из 200 пользователей?",
     "Конверсия в покупку снизилась. Как выяснить, на каком шаге воронки возникла проблема?",
     "Какую метрику выберешь для оценки новой функции рекомендаций и почему?",
+    "DAU вырос, а удержание новых пользователей снизилось. Как проверишь, какие группы дали этот эффект?",
+    "Как сравнить конверсию двух каналов привлечения, если их пользователи отличаются по устройствам?",
+    "Как посчитать конверсию из просмотра карточки товара в покупку за неделю?",
+    "Чем DAU отличается от числа сессий? Как обе метрики изменятся, если пользователи стали заходить чаще?",
+    "С чего начать анализ роста выручки в приложении за месяц?",
+    "Почему средний доход на пользователя может упасть при росте среднего чека?",
+    "Как выбрать период наблюдения для оценки удержания пользователей подписки?",
   ],
 };
 
 function demoQuestion(session) {
   const topics = Object.keys(demoPrompts);
-  const topic = demoPrompts[session.label] ? session.label : topics[session.position];
+  const topic = demoPrompts[session.label] ? session.label : topics[session.position % topics.length];
   return { ...session, topic, prompt: demoPrompts[topic][session.position] };
 }
 
@@ -277,9 +313,10 @@ function applyDemoTraining(command) {
       if (state.active) throw new Error("У тебя уже есть активная тренировка.");
       const label = command.action === "start_vacancy" ? VACANCY_TRAINING : command.topic;
       const id = (latest?.id ?? 0) + 1;
-      state.active = demoQuestion({ id, label, position: 0, total: 3, awaiting_next: false });
+      const total = command.question_count ?? SHORT_QUESTION_COUNT;
+      state.active = demoQuestion({ id, label, position: 0, total, awaiting_next: false });
       updated.history.unshift({
-        id, label, status: "active", answered: 0, average: null,
+        id, label, status: "active", answered: 0, total, average: null,
         created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
       });
       updated.history = updated.history.slice(0, 5);

@@ -6,7 +6,14 @@ import httpx
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
-from analystmock.models import Assessment, Feedback, IndependentReview, Question, Quiz
+from analystmock.models import (
+    SHORT_QUESTION_COUNT,
+    Assessment,
+    Feedback,
+    IndependentReview,
+    Question,
+    ShortQuiz,
+)
 from analystmock.roles import DEFAULT_ROLE, ROLES, RoleId
 from analystmock.short_feedback import AIComment, COMMENT_GRADING, SHORT_GRADING, ShortFeedback
 from analystmock.sql_checker import SQLCheck, grade_sql
@@ -24,16 +31,18 @@ RULES = """
 """
 
 GENERATION = """
-Составь ровно 3 разных самодостаточных вопроса для короткой тренировки.
+Составь ровно {question_count} разных самодостаточных вопросов для тренировки.
 Допустимые темы: {topics}.
 Если дана тема, все вопросы должны быть по этой теме. Если дана вакансия,
 используй её требования в рамках допустимых тем выбранного направления.
-Для смешанной тренировки выбери три разные темы из доступных.
-Учитывай список недавних вопросов и избегай буквальных повторов.
+В смешанной тренировке охвати доступные темы. Если тема повторяется, проверь другой её аспект.
+В тренировке по одному навыку переходи от базовых вопросов к практическим задачам.
+Учитывай недавние вопросы и избегай повторов условий, проверяемых действий и решений.
 Если указаны focus_topics, используй их для смешанной тренировки и в рамках
 требований вакансии. Начни с темы, по которой нужно собрать больше данных.
 Для SQL укажи схему таблиц, поля и все необходимые условия, диалект PostgreSQL.
 {guidance}
+Формулируй условия и эталонные ответы кратко.
 В reference_answer дай проверяемое решение, в criteria - 2-5 существенных
 критериев проверки. Каждый критерий не длиннее 200 символов.
 Не используй задачи, которым нужны изображения, файлы или внешние ссылки.
@@ -71,7 +80,9 @@ class AIUnavailable(Exception):
 
 def generation_rules(role: RoleId) -> str:
     config = ROLES[role]
-    return GENERATION.format(topics=", ".join(config.topics), guidance=config.generation_guidance)
+    return GENERATION.format(
+        question_count=SHORT_QUESTION_COUNT, topics=", ".join(config.topics), guidance=config.generation_guidance,
+    )
 
 
 class OpenAITrainer:
@@ -105,12 +116,12 @@ class OpenAITrainer:
     async def generate(
         self, topic: str, vacancy: str, recent: list[str], *,
         focus_topics: tuple[str, ...] = (), role: RoleId = DEFAULT_ROLE,
-    ) -> Quiz:
+    ) -> ShortQuiz:
         return await self._parse(
             generation_rules(role),
             {"topic": topic, "vacancy": vacancy, "recent_questions": recent, "focus_topics": focus_topics},
-            Quiz,
-            5500,
+            ShortQuiz,
+            8500,
             role,
         )
 
@@ -147,7 +158,10 @@ class OllamaTrainer:
     async def close(self) -> None:
         await self.client.aclose()
 
-    async def _parse(self, instructions: str, payload: dict, schema: type[BaseModel], tokens: int, role: RoleId):
+    async def _parse(
+        self, instructions: str, payload: dict, schema: type[BaseModel], tokens: int, role: RoleId,
+        *, context_tokens: int = 4096,
+    ):
         schema_json = schema.model_json_schema()
         hint = "" if schema.__name__ == "AIComment" else (
             " Структура JSON должна строго соответствовать этой схеме: "
@@ -165,7 +179,7 @@ class OllamaTrainer:
             "format": schema_json,
             "stream": False,
             "keep_alive": "10m",
-            "options": {"temperature": 0, "num_ctx": 4096, "num_predict": tokens},
+            "options": {"temperature": 0, "num_ctx": context_tokens, "num_predict": tokens},
         }
         try:
             async with self._lock:
@@ -190,13 +204,14 @@ class OllamaTrainer:
     async def generate(
         self, topic: str, vacancy: str, recent: list[str], *,
         focus_topics: tuple[str, ...] = (), role: RoleId = DEFAULT_ROLE,
-    ) -> Quiz:
+    ) -> ShortQuiz:
         return await self._parse(
             generation_rules(role),
             {"topic": topic, "vacancy": vacancy, "recent_questions": recent, "focus_topics": focus_topics},
-            Quiz,
-            3000,
+            ShortQuiz,
+            4500,
             role,
+            context_tokens=8192,
         )
 
     async def grade_bank_sql(self, question: Question, answer: str, check: SQLCheck, *, role: RoleId) -> Feedback:

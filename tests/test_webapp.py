@@ -16,6 +16,7 @@ from analystmock.db import Store
 from analystmock.models import Feedback, IndependentReview, Question, Quiz
 from analystmock.roles import DEFAULT_ROLE
 from analystmock.service import TrainingService
+from analystmock.sql_bank import make_sql_quiz
 from analystmock.vacancies import Vacancy
 from analystmock.webapp import create_web_app
 
@@ -90,7 +91,7 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
             prompt=f"Задание {position + 1}. Когда использовать медиану?",
             reference_answer="Медиана устойчива к выбросам.",
             criteria=["Назвать свойство медианы", "Привести пример распределения"],
-        ) for position in range(3)])
+        ) for position in range(5)])
         feedback = Feedback(
             correctness=4, completeness=3, clarity=1, strengths=["Подход верный"], errors=[],
             improvement="Добавь пример.", sample_answer="Медиана устойчива к выбросам.",
@@ -125,19 +126,20 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.assertEqual(response.status, expected_status, payload.get("error"))
         return payload["profile"]
 
-    async def test_completes_three_questions_and_reviews_inside_webapp(self):
+    async def test_completes_five_questions_and_reviews_inside_webapp(self):
         profile = await self.act("start", topic="Смешанная тренировка")
         session = profile["training"]["active"]
         self.assertEqual(session["position"], 0)
+        self.assertEqual(session["total"], 5)
         self.assertNotIn("reference_answer", session)
         self.assertNotIn("criteria", session)
         session_id = session["id"]
-        for position in range(3):
+        for position in range(5):
             profile = await self.act("answer", session_id=session_id, position=position, text="Медиана устойчива.")
             report = profile["training"]["report"]
             self.assertIn("8/10", report["body"])
             self.assertEqual(report["answer"], "Медиана устойчива.")
-            if position < 2:
+            if position < 4:
                 self.assertTrue(profile["training"]["active"]["awaiting_next"])
                 profile = await self.act("next", session_id=session_id, position=position)
                 self.assertEqual(profile["training"]["active"]["position"], position + 1)
@@ -148,14 +150,16 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         profile = await self.act("review", answer_id=report["id"])
         self.assertIn("Баллы подтверждены", profile["training"]["report"]["body"])
         self.assertFalse(profile["training"]["report"]["can_review"])
-        self.assertEqual(self.trainer.grade.await_count, 3)
+        self.assertEqual(self.trainer.grade.await_count, 5)
         self.trainer.review.assert_awaited_once()
 
-    async def test_existing_session_can_resume_and_repeated_answers_are_not_regraded(self):
-        session = await self.service.start(11, "Статистика")
+    async def test_three_question_session_can_resume_and_repeated_answers_are_not_regraded(self):
+        quiz = Quiz(questions=self.trainer.generate.return_value.questions[:3])
+        session = self.store.create(11, "Статистика", quiz)
         response = await self.client.post("/api/overview", data=signed_data())
         profile = await response.json()
         self.assertEqual(profile["training"]["active"]["id"], session.id)
+        self.assertEqual(profile["training"]["active"]["total"], 3)
 
         async def answer():
             response = await self.client.post("/api/training", json={
@@ -216,13 +220,13 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
             prompt=f"Вопрос {index + 1}. Когда сервер возвращает HTTP 404?",
             reference_answer="Ресурс с таким идентификатором отсутствует.",
             criteria=["Объяснить отсутствие ресурса", "Отличить от ошибки сервера"],
-        ) for index in range(3)])
+        ) for index in range(5)])
         profile = await self.act("start", topic="HTTP и API", role="backend")
         session_id = profile["training"]["active"]["id"]
         self.assertEqual(self.trainer.generate.await_args.kwargs["role"], "backend")
-        for position in range(3):
+        for position in range(5):
             profile = await self.act("answer", session_id=session_id, position=position, text="Ресурс не найден.")
-            if position < 2:
+            if position < 4:
                 await self.act("next", session_id=session_id, position=position)
 
         self.assertEqual(self.trainer.grade.await_args.kwargs["role"], "backend")
@@ -274,6 +278,8 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
                 "Как проверить GET-запрос для существующего ресурса?",
                 "Как проверить POST-запрос без обязательного поля?",
                 "Как проверить обработку запроса с неизвестным идентификатором?",
+                "Какие проверки нужны для верхней границы лимита пагинации?",
+                "Как проверить тело ответа при недопустимом значении поля статуса?",
             )
         ])
 
@@ -295,11 +301,11 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.trainer.generate.await_args.kwargs["role"], "qa")
         self.assertIn(vacancy.title, self.trainer.generate.await_args.args[1])
 
-        for position in range(3):
+        for position in range(5):
             profile = await self.act(
                 "answer", session_id=session_id, position=position, text="Проверю статус и тело ответа.",
             )
-            if position < 2:
+            if position < 4:
                 await self.act("next", session_id=session_id, position=position)
 
         self.assertEqual(self.trainer.grade.await_args.kwargs["role"], "qa")
@@ -309,3 +315,81 @@ class MiniAppTrainingTests(IsolatedAsyncioTestCase):
         self.assertEqual(profile["history"][0]["id"], session_id)
         profile = await self.act("select_role", role="backend")
         self.assertEqual(profile["history"], [])
+
+    async def test_skill_practice_completes_ten_questions_with_legacy_web_history(self):
+        short_quiz = self.trainer.generate.return_value
+        legacy = self.store.create(11, "Статистика", Quiz(questions=short_quiz.questions[:3]))
+        legacy_id = legacy.id
+        for position in range(3):
+            self.store.save_answer(
+                legacy, -(legacy_id * 3 + position + 1), "Старый ответ.", self.trainer.grade.return_value,
+            )
+            if position < 2:
+                legacy = self.store.next_question(11)
+
+        second_batch = Quiz(questions=[
+            short_quiz.questions[0].model_copy(update={"prompt": f"Задание {index + 6}. Когда использовать медиану?"})
+            for index in range(5)
+        ])
+        self.trainer.generate.side_effect = [short_quiz, second_batch]
+        profile = await self.act("start", topic="Статистика", question_count=10)
+        session_id = profile["training"]["active"]["id"]
+        self.assertEqual(self.trainer.generate.await_count, 2)
+        recent = self.trainer.generate.await_args.args[2]
+        self.assertEqual(recent[-5:], [question.prompt for question in short_quiz.questions])
+
+        for position in range(10):
+            active = profile["training"]["active"]
+            self.assertEqual((active["position"], active["total"], active["topic"]), (position, 10, "Статистика"))
+            profile = await self.act("answer", session_id=session_id, position=position, text="Медиана устойчива.")
+            if position == 7:
+                await self.act(
+                    "answer", session_id=session_id, position=position, text="Медиана устойчива.", expected_status=409,
+                )
+            if position < 9:
+                profile = await self.act("next", session_id=session_id, position=position)
+
+        self.assertIsNone(profile["training"]["active"])
+        self.assertEqual(self.trainer.grade.await_count, 10)
+        self.assertEqual(profile["completed"], 2)
+        self.assertEqual([(row["answered"], row["total"]) for row in profile["history"]], [(10, 10), (3, 3)])
+
+    async def test_skills_and_sql_results_follow_selected_role(self):
+        analyst_quiz = make_sql_quiz([])
+        previous = self.store.create(11, "SQL", analyst_quiz)
+        self.store.save_answer(previous, 42, "Мой SQL-ответ.", self.trainer.grade.return_value)
+        self.store.cancel(11)
+
+        profile = await self.act("select_role", role="qa")
+        counts = {topic["name"]: topic["count"] for topic in profile["topics"]}
+        self.assertEqual(counts, {"Тест-дизайн": 0, "Тестирование API": 0, "Баг-репорты": 0, "SQL": 0})
+        await self.act("start", topic="Статистика", question_count=10, expected_status=422)
+        await self.act("start", topic="Смешанная тренировка", question_count=10, expected_status=422)
+        self.trainer.generate.assert_not_awaited()
+
+        self.service.question_banks["SQL"] = make_sql_quiz
+        profile = await self.act("start", topic="SQL", question_count=10)
+        active = profile["training"]["active"]
+        self.assertEqual((active["topic"], active["total"]), ("SQL", 10))
+        quiz = self.store.active(11).quiz
+        self.assertEqual(len({question.prompt for question in quiz.questions}), 10)
+        self.trainer.generate.assert_not_awaited()
+        await self.act("cancel", session_id=active["id"], position=0)
+
+        profile = await self.act("select_role", role=DEFAULT_ROLE)
+        counts = {topic["name"]: topic["count"] for topic in profile["topics"]}
+        self.assertEqual(counts, {"SQL": 1, "Статистика": 0, "A/B-тесты": 0, "Продуктовые метрики": 0})
+
+    async def test_skill_practice_refuses_wrong_question_count_or_topic(self):
+        valid = self.trainer.generate.return_value
+        self.trainer.generate.side_effect = [valid, Quiz(questions=valid.questions[:3])]
+        await self.act("start", topic="Статистика", question_count=10, expected_status=503)
+        other_topic = Quiz(questions=[
+            valid.questions[0].model_copy(update={
+                "topic": "A/B-тесты", "prompt": f"Задание {index + 6}. Проверь эксперимент.",
+            })
+            for index in range(5)
+        ])
+        self.trainer.generate.side_effect = [valid, other_topic]
+        await self.act("start", topic="Статистика", question_count=10, expected_status=503)
+        self.assertIsNone(self.store.active(11))

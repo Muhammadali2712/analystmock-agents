@@ -1,6 +1,6 @@
 from random import sample
 
-from analystmock.models import Question, Quiz
+from analystmock.models import SHORT_QUESTION_COUNT, Question, QuestionCount, Quiz
 
 SOURCES = (
     "https://www.postgresql.org/docs/current/functions-aggregate.html",
@@ -45,13 +45,71 @@ SQL_QUESTIONS = [
         reference_answer="SELECT COUNT(DISTINCT user_id) FROM orders WHERE status = 'paid' AND created_at >= '2026-09-01' AND created_at < '2026-10-01';",
         criteria=["Пользователи не дублируются", "Учитываются только оплаченные заказы", "Включён весь сентябрь, октябрь исключён"],
     ),
+    Question(
+        topic="SQL",
+        prompt=(
+            "PostgreSQL. users(id PRIMARY KEY) и orders(id PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "status TEXT NOT NULL). Выведи id всех пользователей, у которых нет ни одного "
+            "заказа со статусом 'paid'. У пользователя могут быть заказы в других статусах."
+        ),
+        reference_answer=(
+            "SELECT u.id FROM users u WHERE NOT EXISTS ("
+            "SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.status = 'paid');"
+        ),
+        criteria=["Учтены пользователи без заказов", "Оплаченный заказ исключает пользователя из результата"],
+    ),
+    Question(
+        topic="SQL",
+        prompt=(
+            "PostgreSQL. orders(id PRIMARY KEY, user_id INTEGER NOT NULL, created_at TIMESTAMP NOT NULL). "
+            "Выведи user_id и дату первого заказа каждого пользователя, у которого есть заказы. "
+            "В результате должна быть одна строка на пользователя."
+        ),
+        reference_answer=(
+            "SELECT user_id, MIN(created_at) AS first_order_at FROM orders GROUP BY user_id;"
+        ),
+        criteria=["По одной строке на пользователя", "Выбрано минимальное время created_at"],
+    ),
+    Question(
+        topic="SQL",
+        prompt=(
+            "PostgreSQL. users(id PRIMARY KEY), orders(user_id INTEGER NOT NULL, status TEXT NOT NULL, "
+            "amount NUMERIC NOT NULL). Для каждого пользователя выведи id, сумму заказов со статусом 'paid' "
+            "и сумму заказов со статусом 'new' в двух отдельных столбцах. Если заказов в статусе нет, сумма равна 0."
+        ),
+        reference_answer=(
+            "SELECT u.id, SUM(CASE WHEN o.status = 'paid' THEN o.amount ELSE 0 END) AS paid_amount, "
+            "SUM(CASE WHEN o.status = 'new' THEN o.amount ELSE 0 END) AS new_amount "
+            "FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id;"
+        ),
+        criteria=[
+            "Сохранены все пользователи", "Суммы paid и new посчитаны раздельно",
+            "При отсутствии заказов в статусе возвращается 0",
+        ],
+    ),
+    Question(
+        topic="SQL",
+        prompt=(
+            "PostgreSQL. orders(id PRIMARY KEY, user_id INTEGER NOT NULL, amount NUMERIC NOT NULL, "
+            "status TEXT NOT NULL). Найди оплаченные заказы, сумма которых строго больше средней суммы "
+            "всех оплаченных заказов того же пользователя. Выведи id, user_id и amount."
+        ),
+        reference_answer=(
+            "SELECT o.id, o.user_id, o.amount FROM orders o WHERE o.status = 'paid' AND o.amount > ("
+            "SELECT AVG(p.amount) FROM orders p WHERE p.user_id = o.user_id AND p.status = 'paid');"
+        ),
+        criteria=[
+            "Средняя сумма считается по каждому пользователю", "Учитываются только оплаченные заказы",
+            "Отбираются заказы строго выше среднего",
+        ],
+    ),
 ]
 
 
-def make_sql_quiz(recent):
+def make_sql_quiz(recent, *, question_count: QuestionCount = SHORT_QUESTION_COUNT):
     used = {text.strip().casefold() for text in recent}
     fresh = [q for q in SQL_QUESTIONS if q.prompt.strip().casefold() not in used]
     seen = [q for q in SQL_QUESTIONS if q.prompt.strip().casefold() in used]
-    selected = sample(fresh, min(3, len(fresh)))
-    selected += sample(seen, 3 - len(selected))
+    selected = sample(fresh, min(question_count, len(fresh)))
+    selected += sample(seen, question_count - len(selected))
     return Quiz(questions=[q.model_copy(deep=True) for q in selected])

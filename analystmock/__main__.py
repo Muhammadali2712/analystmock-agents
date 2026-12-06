@@ -39,7 +39,10 @@ async def check_provider(settings, benchmark: bool) -> None:
             raise AIUnavailable("При проверке провайдер сгенерировал вопросы по другой теме.")
         question = quiz.questions[0]
         feedback = await trainer.grade(question, question.reference_answer)
-        print(f"{settings.provider} · {settings.model} · получено 3 вопроса и пробная оценка {feedback.score}/10")
+        print(
+            f"{settings.provider} · {settings.model} · получено {len(quiz.questions)} вопросов "
+            f"и пробная оценка {feedback.score}/10"
+        )
     finally:
         await trainer.close()
 

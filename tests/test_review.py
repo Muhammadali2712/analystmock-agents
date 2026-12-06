@@ -31,6 +31,14 @@ class SQLVerificationTests(unittest.TestCase):
     def test_multiple_statements_have_no_verification(self):
         self.assertIsNone(verify_sql(LAST_ORDER, DISTINCT_ON + " SELECT 2;"))
 
+    def test_extended_bank_queries_run_on_both_fixtures(self):
+        for question in SQL_QUESTIONS[6:]:
+            with self.subTest(prompt=question.prompt):
+                result = verify_sql(question, question.reference_answer)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.fixture_count, 2)
+                self.assertTrue(result.matches)
+
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

@@ -22,13 +22,13 @@ from analystmock.sql_bank import SQL_QUESTIONS
 from analystmock.vacancies import Vacancy
 
 
-def sample_quiz(topic="SQL"):
+def sample_quiz(topic="SQL", count=5):
     return Quiz(questions=[Question(
         topic=topic,
         prompt=f"В таблице orders есть user_id. Как получить число уникальных пользователей? Вариант {i}.",
         reference_answer="SELECT COUNT(DISTINCT user_id) FROM orders;",
         criteria=["Подсчёт уникальных пользователей", "Использована таблица orders"],
-    ) for i in range(3)])
+    ) for i in range(count)])
 
 
 def sample_feedback(score=5, uncertain=False):
@@ -61,15 +61,15 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.directory.cleanup()
 
-    async def test_full_session_finishes_after_three_answers(self):
+    async def test_quick_session_finishes_after_five_answers(self):
         await self.service.start(11, "SQL")
-        for i in range(3):
+        for i in range(5):
             _, active = await self.service.answer(11, 100 + i, "COUNT(DISTINCT user_id)")
-            if i < 2:
+            if i < 4:
                 self.assertTrue(active.awaiting_next)
                 self.store.next_question(11)
         self.assertIsNone(self.store.active(11))
-        self.assertEqual(self.store.statistics(11)["answers"], 3)
+        self.assertEqual(self.store.statistics(11)["answers"], 5)
         self.assertEqual(self.store.statistics(11)["completed"], 1)
 
     async def test_restart_restores_question_and_pending_feedback(self):
@@ -86,7 +86,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.active(11).awaiting_next)
 
     async def test_database_from_previous_release_keeps_analyst_history(self):
-        session = self.store.create(11, "SQL", sample_quiz())
+        session = self.store.create(11, "SQL", sample_quiz(count=3))
         self.store.save_answer(session, 1, "Ответ на SQL", sample_feedback())
         with self.store.connection:
             self.store.connection.execute("DROP INDEX sessions_by_role")
@@ -160,6 +160,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UserNotice):
             await empty.start(22, "SQL")
         self.assertEqual(len(self.store.history(22)), 0)
+
+    async def test_full_training_obeys_limit_before_asking_for_second_batch(self):
+        service = TrainingService(self.store, self.trainer, daily_limit=1)
+        with self.assertRaisesRegex(UserNotice, "лимит AI-запросов"):
+            await service.start(11, "SQL", question_count=10)
+        self.trainer.generate.assert_awaited_once()
+        self.assertIsNone(self.store.active(11))
+        self.assertEqual(self.store.history(11), [])
+
+    async def test_repeated_questions_between_batches_are_rejected(self):
+        with self.assertRaisesRegex(AIUnavailable, "повторил вопросы"):
+            await self.service.start(11, "SQL", question_count=10)
+        self.assertEqual(self.trainer.generate.await_count, 2)
+        self.assertIsNone(self.store.active(11))
 
     async def test_flagged_and_uncertain_scores_are_excluded(self):
         await self.service.start(11, "SQL")
@@ -261,11 +275,16 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.feed_update(self.bot, update)
 
     async def test_real_dispatcher_private_training_flow(self):
-        for text in ["/start", "По теме", "SQL", "Первый ответ", "Следующий вопрос", "Второй ответ", "/next", "Третий ответ", "Мой прогресс"]:
+        for text in ["/start", "По теме", "SQL"]:
             await self.message(text)
+        for position in range(5):
+            await self.message(f"Ответ {position + 1}")
+            if position < 4:
+                await self.message("Следующий вопрос" if position % 2 == 0 else "/next")
+        await self.message("Мой прогресс")
         self.assertEqual(self.store.statistics(11)["completed"], 1)
         self.assertTrue(any("Завершено тренировок: 1" in text for _, text in self.sent))
-        self.assertEqual(self.trainer.grade.await_count, 3)
+        self.assertEqual(self.trainer.grade.await_count, 5)
 
     async def test_unknown_users_and_groups_cannot_call_ai(self):
         await self.message("SQL", 33)
@@ -446,6 +465,20 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Базы данных", instructions)
             self.assertNotIn("Product Analyst", instructions)
             self.assertNotIn("A/B-тесты", instructions)
+        finally:
+            await trainer.close()
+
+    async def test_generation_requests_exactly_five_questions(self):
+        trainer = OpenAITrainer("local-test-key", "test-model")
+        output = SimpleNamespace(status="completed", output_parsed=sample_quiz("Тест-дизайн", count=5))
+        trainer.client.responses.parse = AsyncMock(return_value=output)
+        try:
+            quiz = await trainer.generate("Тест-дизайн", "", [], role="qa")
+            self.assertEqual(len(quiz.questions), 5)
+            arguments = trainer.client.responses.parse.await_args.kwargs
+            self.assertIn("ровно 5", arguments["instructions"])
+            schema = arguments["text_format"].model_json_schema()["properties"]["questions"]
+            self.assertEqual((schema["minItems"], schema["maxItems"]), (5, 5))
         finally:
             await trainer.close()
 
