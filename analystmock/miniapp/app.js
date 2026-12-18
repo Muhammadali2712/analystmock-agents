@@ -73,7 +73,6 @@ function renderProfile() {
   $("single-direction").hidden = directions.length > 1;
   $("single-direction").textContent = directions.find(({ id }) => id === profile.role)?.label || "";
   $("greeting").textContent = profile.name ? `Привет, ${profile.name}!` : "Твой прогресс";
-  $("avatar").textContent = Array.from(profile.name.trim())[0]?.toLocaleUpperCase("ru") || "AM";
   $("completed").textContent = number.format(profile.completed);
   $("answers").textContent = number.format(profile.answers);
   $("average").textContent = score(profile.average);
@@ -110,6 +109,7 @@ function renderProfile() {
     notice("История пока пуста", "Здесь появятся результаты первых тренировок."),
   ]));
 
+  $("skill-lock-note").hidden = !profile.training.active;
   $("skill-cards").replaceChildren(...profile.topics.map((topic) => {
     const card = element("article", "card skill-card");
     const heading = element("div", "row");
@@ -279,7 +279,7 @@ function showPage(page) {
     if (selected) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
-  window.scrollTo(0, 0);
+  $("page-scroll").scrollTop = 0;
   if (page === "vacancies" && !jobsOpened) {
     jobsOpened = true;
     loadJobs(currentScope || "all");
@@ -323,6 +323,7 @@ async function start() {
     $("demo-note").hidden = !demo;
     $("gate").hidden = true;
     $("app").hidden = false;
+    $("navigation").hidden = false;
   } catch (error) {
     $("gate-title").textContent = "Кабинет недоступен";
     $("gate-text").textContent = error.message;

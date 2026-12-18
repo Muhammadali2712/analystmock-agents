@@ -105,6 +105,12 @@ async function train(command) {
     const updated = demo ? applyDemoTraining(command) : (await api("training", { command })).profile;
     updateTraining(updated, command);
     setTrainingStatus(command.action === "cancel" ? "Тренировка остановлена. Ответы сохранены." : "");
+    if (["answer", "review"].includes(command.action) && trainingView !== "complete") {
+      requestAnimationFrame(() => {
+        if (!$("practice").hidden) $("training-content").querySelector(".answer-report")
+          ?.scrollIntoView({ block: "start" });
+      });
+    }
   } catch (error) {
     if (error.profile) updateTraining(error.profile, command);
     setTrainingStatus(error.message, true);
@@ -178,16 +184,192 @@ function modeCards(modes) {
   return cards;
 }
 
+// Render a small, deliberately safe subset of Markdown. All content comes from
+// textContent / text nodes, including user and model output; never inject HTML.
+function appendInline(parent, text) {
+  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    parent.append(document.createTextNode(text.slice(offset, match.index)));
+    parent.append(element(match[1] !== undefined ? "code" : "strong", "", match[1] ?? match[2]));
+    offset = match.index + match[0].length;
+  }
+  parent.append(document.createTextNode(text.slice(offset)));
+}
+
+function richText(text, classname = "") {
+  const root = element("div", `rich-text ${classname}`.trim());
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let paragraph = [];
+  let list = null;
+  let code = null;
+  let language = "";
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const node = element("p");
+    appendInline(node, paragraph.join("\n"));
+    root.append(node);
+    paragraph = [];
+  };
+  const flushCode = () => {
+    const pre = element("pre", "code-block");
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", language ? `Код: ${language}` : "Код");
+    pre.append(element("code", "", code.join("\n")));
+    root.append(pre);
+    code = null;
+  };
+  for (const line of lines) {
+    if (code !== null) {
+      if (/^\s*```\s*$/.test(line)) flushCode();
+      else code.push(line);
+      continue;
+    }
+    const fence = line.match(/^\s*```([\w+-]*)\s*$/);
+    if (fence) {
+      flushParagraph();
+      list = null;
+      code = [];
+      language = fence[1];
+      continue;
+    }
+    if (!line.trim()) {
+      flushParagraph();
+      list = null;
+      continue;
+    }
+    const bullet = line.match(/^\s*[•*-]\s+(.+)$/);
+    const ordered = line.match(/^\s*(\d+)\.\s+(.+)$/);
+    if (bullet || ordered) {
+      flushParagraph();
+      const tag = ordered ? "ol" : "ul";
+      if (!list || list.localName !== tag) {
+        list = element(tag);
+        if (ordered) list.start = Number(ordered[1]);
+        root.append(list);
+      }
+      const item = element("li");
+      appendInline(item, bullet ? bullet[1] : ordered[2]);
+      list.append(item);
+      continue;
+    }
+    list = null;
+    paragraph.push(line);
+  }
+  if (code !== null) flushCode();
+  flushParagraph();
+  return root;
+}
+
+function reportScore(label, value, primary = false) {
+  const cell = element("div", `report-score${primary ? " report-score-primary" : ""}`);
+  const result = element("strong", "report-score-value", value);
+  cell.append(element("span", "meta", label), result);
+  return cell;
+}
+
+function parseReport(body) {
+  const lines = String(body ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const parts = [{ heading: "", lines: [] }];
+  const marks = new Map();
+  let criteria = null;
+  let inCode = false;
+  let section = false;
+  for (const line of lines) {
+    if (/^\s*```(?:[\w+-]*)\s*$/.test(line)) {
+      inCode = !inCode;
+      parts.at(-1).lines.push(line);
+      continue;
+    }
+    if (!inCode) {
+      const heading = line.match(/^\s*(Что получилось|Что повторить|Пример ответа):\s*(.*)$/);
+      if (heading) {
+        section = true;
+        parts.push({ heading: heading[1], lines: heading[2] ? [heading[2]] : [] });
+        continue;
+      }
+      // Only pull exact, numeric score/criteria lines from the introductory
+      // block. Keep disputed, self-check, and unfamiliar formats as text.
+      if (!section) {
+        const mark = line.match(/^\s*(Оценка AI|Первая оценка|Оценка ревьюера|Итоговая оценка):\s*((?:10|[0-9])(?:[.,][0-9]+)?)\s*\/\s*10\s*$/);
+        if (mark && Number(mark[2].replace(",", ".")) <= 10 && !marks.has(mark[1])) {
+          marks.set(mark[1], `${mark[2]}/10`);
+          continue;
+        }
+        const values = line.match(/^\s*Правильность:\s*([0-5])\/5\s*·\s*Полнота:\s*([0-3])\/3\s*·\s*Понятность:\s*([0-2])\/2\s*$/);
+        if (values && !criteria) {
+          criteria = [
+            { name: "Правильность", value: Number(values[1]), max: 5 },
+            { name: "Полнота", value: Number(values[2]), max: 3 },
+            { name: "Понятность", value: Number(values[3]), max: 2 },
+          ];
+          continue;
+        }
+      }
+    }
+    parts.at(-1).lines.push(line);
+  }
+  return { marks, criteria, parts };
+}
+
+function structuredReport(body) {
+  const root = element("div", "structured-report");
+  const { marks, criteria, parts } = parseReport(body);
+  if (marks.size) {
+    const block = element("div", "report-scores");
+    const mainLabel = marks.has("Итоговая оценка") ? "Итоговая оценка" : "Оценка AI";
+    if (marks.has(mainLabel)) block.append(reportScore(mainLabel, marks.get(mainLabel), true));
+    const remaining = element("div", "report-score-grid");
+    for (const [label, value] of marks) {
+      if (label !== mainLabel) remaining.append(reportScore(label, value));
+    }
+    if (remaining.childElementCount) block.append(remaining);
+    root.append(block);
+  }
+  if (criteria) {
+    const block = element("div", "report-criteria");
+    for (const { name, value, max } of criteria) {
+      const criterion = element("div", "report-criterion");
+      const heading = element("div", "row");
+      heading.append(element("span", "meta", name), element("strong", "", `${value}/${max}`));
+      const progress = element("progress");
+      progress.max = max;
+      progress.value = value;
+      progress.setAttribute("aria-label", `${name}: ${value} из ${max}`);
+      criterion.append(heading, progress);
+      block.append(criterion);
+    }
+    root.append(block);
+  }
+  for (const part of parts) {
+    const text = part.lines.join("\n").trim();
+    if (!part.heading && !text) continue;
+    const content = richText(text);
+    if (part.heading === "Пример ответа") {
+      const details = element("details", "report-section report-example");
+      details.append(element("summary", "", part.heading), content);
+      root.append(details);
+    } else if (part.heading) {
+      const section = element("section", `report-section ${part.heading === "Что получилось" ? "report-positive" : "report-improve"}`);
+      section.append(element("h3", "", part.heading), content);
+      root.append(section);
+    } else {
+      root.append(content);
+    }
+  }
+  return root;
+}
+
 function reportCard(report, includeQuestion = false) {
   if (!report) return notice("Разборов пока нет", "Ответь на вопрос тренировки, чтобы получить разбор.");
-  const card = element("article", "card report-card");
+  const card = element("article", "card report-card answer-report");
   card.append(element("h2", "", "Разбор ответа"));
   if (includeQuestion) {
-    card.append(element("p", "meta", report.topic), element("p", "question-text", report.question));
+    card.append(element("p", "meta", report.topic), richText(report.question, "question-text"));
   }
   const answer = element("details", "submitted-answer");
   answer.append(element("summary", "", "Твой ответ"), element("p", "report-copy", report.answer));
-  card.append(answer, element("div", "report-copy", report.body));
+  card.append(answer, structuredReport(report.body));
   if (report.can_review) {
     card.append(actionButton("Перепроверить", "button secondary", () => train({ action: "review", answer_id: report.id })));
   }
@@ -252,7 +434,7 @@ function summaryCards(result, modes, active) {
       : question.state === "self_check" ? "Самопроверка" : "Спорная оценка";
     row.append(
       element("summary", "", `Вопрос ${question.position + 1} · ${question.topic} · ${mark}`),
-      element("p", "report-copy", question.prompt),
+      richText(question.prompt),
     );
     if (question.criteria.length) {
       const parts = question.criteria.map((part) => `${part.name} ${part.score}/${part.max}`);
@@ -305,7 +487,7 @@ function renderTraining() {
   progress.max = active.total;
   progress.value = active.position + Number(active.awaiting_next);
   progress.setAttribute("aria-label", "Отвечено вопросов");
-  task.append(heading, progress, element("h2", "question-text", active.prompt));
+  task.append(heading, progress, richText(active.prompt, "question-text"));
   const current = { session_id: active.id, position: active.position };
   const actions = element("div", "training-actions");
   if (active.awaiting_next) {
@@ -431,7 +613,7 @@ function applyDemoTraining(command) {
       state.report = {
         id: updated.answers + 1, topic: question.topic, question: question.prompt,
         answer: command.text, can_review: true,
-        body: "Демо-оценка 8/10.\n\nПеред собеседованием попробуй объяснить ход рассуждений и проверить граничные случаи.",
+        body: "Оценка AI: 8/10\nПравильность: 5/5 · Полнота: 1/3 · Понятность: 2/2\n\nЭто демонстрационный разбор, а не реальная оценка ответа.\n\nЧто получилось:\n• Показан пример обратной связи.\n\nЧто повторить:\nПроверь граничные случаи.\n\nПример ответа:\nДемонстрационный пример SQL:\n```sql\nSELECT user_id, COUNT(*)\nFROM orders\nGROUP BY user_id;\n```",
       };
       latest.answered += 1;
       latest.average = 8;
@@ -455,7 +637,10 @@ function applyDemoTraining(command) {
       break;
     case "review":
       state.report.can_review = false;
-      state.report.body = "Демо-перепроверка завершена.\n\nИтоговая оценка 8/10.";
+      state.report.body = state.report.body.replace(
+        "Оценка AI: 8/10",
+        "Первая оценка: 8/10\nОценка ревьюера: 8/10\nИтоговая оценка: 8/10"
+      );
       break;
   }
   return updated;

@@ -11,6 +11,7 @@
 </head>
 <body>
   <main class="shell">
+    <div id="page-scroll" class="page-scroll">
     <header class="header">
       <div class="logo">
         <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -18,7 +19,6 @@
       </div>
       <div class="identity">
         <span id="demo-note" class="demo-note" hidden>Демо</span>
-        <span id="avatar" class="avatar" aria-hidden="true">AM</span>
       </div>
     </header>
 
@@ -74,6 +74,7 @@
       <section id="skills" hidden>
         <h1>Мои навыки</h1>
         <p class="intro">Навык подтверждается по трём и более бесспорным ответам со средним баллом от 8 из 10.</p>
+        <p id="skill-lock-note" class="training-status" hidden>Заверши или останови текущую тренировку, чтобы начать новую по навыку.</p>
         <div id="skill-cards" class="stack"></div>
         <div id="progress-details" class="stack training-content"></div>
       </section>
@@ -89,7 +90,9 @@
         <div id="jobs" class="stack" aria-live="polite"></div>
       </section>
 
-      <nav class="nav" aria-label="Разделы">
+    </div>
+    </div>
+    <nav id="navigation" class="nav" aria-label="Разделы" hidden>
         <button data-page="overview" aria-controls="overview" aria-current="page">
           <span class="icon icon-overview" aria-hidden="true"></span>Обзор
         </button>
@@ -102,8 +105,7 @@
         <button data-page="vacancies" aria-controls="vacancies">
           <span class="icon icon-vacancies" aria-hidden="true"></span>Вакансии
         </button>
-      </nav>
-    </div>
+    </nav>
   </main>
 </body>
 </html>
