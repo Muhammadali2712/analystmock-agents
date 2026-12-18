@@ -1,5 +1,7 @@
 # AnalystMock
 
+Ссылка на бота: [@AnalystMockBot](https://t.me/AnalystMockBot)
+
 AnalystMock - Telegram-бот для подготовки к собеседованиям.
 
 Мы разрабатываем его как тренажёр, в котором пользователь может отвечать на вопросы, получать оценки и разбирать ошибки.
@@ -65,6 +67,8 @@ cp .env.example .env
 Откройте .env и укажите TELEGRAM_BOT_TOKEN и ALLOWED_USER_IDS.
 
 Telegram ID можно узнать через команду /me у работающего бота.
+
+Для закрытого доступа добавьте Telegram ID преподавателя в ALLOWED_USER_IDS. Для открытого доступа установите PUBLIC_ACCESS=true. После изменения настроек перезапустите бота.
 
 Соберите Docker-образ:
 
